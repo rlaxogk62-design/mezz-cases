@@ -1,0 +1,7 @@
+/* ㉙ 투자 케이스 사이트에만 있는 꾸밈 — 탭 줄 없이 한 장짜리 화면 (나머지는 대시보드 style.css · tools.css · invest.css를 그대로 쓴다) */
+.sitebar { max-width: 1500px; margin: 0 auto; padding: 0 40px; }
+.sitebar .proxybox { margin: 20px 0 0; }
+.evpane { top: 64px; }
+@media (max-width: 1000px) {
+  .sitebar { padding: 0 16px; }
+}

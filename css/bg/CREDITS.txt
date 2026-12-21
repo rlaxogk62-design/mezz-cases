@@ -1,0 +1,4 @@
+배경 사진 출처: Unsplash (https://unsplash.com/license — 무료, 상업적 이용 가능, 출처 표시 의무 없음). 받은 날 2026-12-08.
+파일 = Unsplash 이미지 주소
+listing-inset.jpg = https://images.unsplash.com/photo-1648275913341-7973ae7bc9b3
+onboard-main.jpg = https://images.unsplash.com/photo-1772178138144-62e59799cc54

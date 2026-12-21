@@ -1,0 +1,93 @@
+/* ㉙ 투자 케이스 — PC에서 돌리는 대시보드에만. invest.js가 탭을 처음 열 때 붙인다 (사진은 새로 받지 않고 있는 것을 새로 짝지음) */
+#invTab .heroart .main { background-image: url("bg/onboard-main.jpg"); }
+#invTab .heroart .inset { background-image: url("bg/listing-inset.jpg"); }
+body.evopen #invTab { margin-right: min(46vw, 760px); }
+#ivCase { scroll-margin-top: 124px; container-type: inline-size; }
+#ivCase > .card, .ivitem { scroll-margin-top: 124px; }
+#invTab .ptseg { margin-bottom: 14px; }
+#invTab .bktable th small { display: block; font-weight: 400; color: var(--muted); white-space: normal; }
+#invTab .bktable td.w { white-space: normal; min-width: 170px; word-break: keep-all; overflow-wrap: anywhere; }
+#invTab .warnc { color: var(--warn) !important; }
+#invTab input.bad { border-color: var(--bad); background: var(--bad-bg); }
+#invTab .chip:disabled, #invTab select:disabled, #invTab input:disabled, #invTab textarea:disabled { opacity: 1; cursor: default; }
+#invTab textarea:disabled, #invTab input:disabled, #invTab select:disabled { background: var(--surface-2); color: var(--ink); }
+#invTab textarea { font: 14px/1.65 var(--sans); }
+table.ivlist tr.on td { background: #F6F8EC; }
+#invTab .ivmove { margin-left: auto; display: flex; gap: 6px; font-weight: 400; }      /* 내보내기 · 가져오기 — 테두리만 (실행 버튼이 아니라서) */
+#invTab .ivmoved { margin-top: 10px; } #invTab .ivmoved ul { margin: 6px 0; } #invTab .ivmoved .mini { margin-top: 4px; }
+.ivdrops { margin-top: 10px; font-size: 13px; } .ivdrops summary { cursor: pointer; color: var(--ink); } .ivdrops ul { margin: 6px 0 0; padding-left: 18px; line-height: 1.7; }
+
+.ivhead .bkpill { font-weight: 600; } .ivhead .note .link { margin-left: 0; }
+.ivseal { display: flex; flex-wrap: wrap; gap: 4px 22px; margin: 12px 0 2px; padding: 10px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 13px; }
+.ivseal b { color: var(--ink); } .ivseal small { color: var(--muted); font: 11px var(--mono); }
+.ivnav { margin: 14px 0 0; }
+.ivdrop { display: flex; gap: 8px; margin-top: 10px; max-width: 620px; } .ivdrop button { white-space: nowrap; }
+
+/* 12개 항목 — 접힌 줄에는 이름 · 볼 것 · 등급, 펼치면 왼쪽 사실 · 오른쪽 내 칸 */
+#ivAll { margin-left: auto; }
+.ivgrp { margin: 22px 0 4px; font-size: 13px; font-weight: 700; color: var(--accent); } .ivgrp:first-of-type { margin-top: 4px; }
+.ivitem { border-top: 1px solid var(--line); } .ivitem:last-of-type { border-bottom: 1px solid var(--line); }
+.ivitem > summary { display: flex; align-items: baseline; gap: 10px; padding: 12px 0; cursor: pointer; list-style: none; }
+.ivitem > summary::-webkit-details-marker { display: none; }
+.ivitem > summary .no { flex: 0 0 22px; font: 600 13px var(--mono); color: var(--muted); }
+.ivitem > summary b { flex: 0 0 auto; color: var(--ink); font-size: 15px; }
+.ivitem > summary .q { flex: 1 1 auto; min-width: 0; color: var(--muted); font-size: 13px; word-break: keep-all; }
+.ivitem > summary .g { flex: 0 0 auto; } .ivitem > summary:hover b { color: var(--accent); }
+.bkpill.ivnone { background: transparent; box-shadow: inset 0 0 0 1px var(--line); font-weight: 400; }
+.ivbody { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 28px; padding: 2px 0 20px 32px; }
+.ivleft { min-width: 0; }
+.ivmine { border-left: 1px solid var(--line); padding-left: 24px; } .ivmine .chips { margin: 2px 0 12px; }
+.ivmine textarea { margin-top: 4px; }
+table.ivfact { width: 100%; border-collapse: collapse; font-size: 13.5px; table-layout: fixed; }
+table.ivfact th { width: 27%; text-align: left; font-weight: 500; color: var(--text); padding: 7px 14px 7px 0; vertical-align: top; word-break: keep-all; overflow-wrap: anywhere; }
+table.ivfact td { padding: 7px 10px 7px 0; vertical-align: top; overflow-wrap: anywhere; word-break: keep-all; line-height: 1.6; }
+table.ivfact tr + tr > * { border-top: 1px solid var(--line); }
+table.ivfact .v { color: var(--ink); font-weight: 600; } table.ivfact small { display: block; color: var(--muted); font-size: 12px; }
+table.ivfact td.t { width: 168px; text-align: right; padding-right: 0; white-space: nowrap; } td.t .evbtn { margin-left: 4px; }
+td.t .evbtn:not(.evdoc) { border-color: transparent; color: var(--muted); padding: 3px 4px; } td.t .evbtn:not(.evdoc):hover { color: var(--ink); text-decoration: underline; }
+.evbtn.evdoc.on { background: #FFF8D6; border-color: #F5D76E; }
+.ivck { display: block; font-size: 11.5px; color: var(--good); margin-top: 3px; } .ivck.bad { color: var(--bad); } .ivck i { font-style: normal; color: var(--muted); margin-left: 5px; }
+.ivlong summary { cursor: pointer; color: var(--ink); } .ivlong[open] summary { color: var(--muted); font-size: 12px; } .ivlong p { margin: 6px 0 0; line-height: 1.7; }
+tr.ivedit td { border-top: 0 !important; } tr.ivedit td { display: flex; gap: 6px; flex-wrap: wrap; } tr.ivedit input { flex: 1 1 160px; width: auto; } tr.ivedit button { padding: 5px 12px; }
+ul.ivmiss { margin: 0 0 10px; padding: 8px 12px 8px 26px; background: var(--warn-bg); border-radius: 4px; font-size: 13px; line-height: 1.6; color: var(--ink); word-break: keep-all; }
+
+/* 값 · 시장 · 약속 · 판단 */
+.ivh { margin: 20px 0 6px; font-size: 14px; font-weight: 700; color: var(--ink); } .ivh small { font-weight: 400; color: var(--muted); font-size: 12px; margin-left: 4px; } .ivh .evbtn { margin-left: 4px; }
+table.ivparts { max-width: 760px; margin-top: 10px; } table.ivloans { max-width: 760px; } table.ivparts tr.kfmain td, table.ivloans tr.kfmain td, #invTab tr.kfmain td { background: var(--surface-2); font-weight: 700; color: var(--ink); }
+.ivfix { margin: 14px 0; padding: 2px 16px 16px; border: 1px solid var(--line-2); border-radius: var(--radius); max-width: 760px; }
+.ivfix label, .ivps label { display: block; font-size: 13px; color: var(--text); margin: 10px 0; }
+.ivfix label span, .ivps label span { display: flex; align-items: center; gap: 8px; margin-top: 4px; } .ivfix input { max-width: 180px; } .ivps input { max-width: 110px; text-align: right; }
+.ivfix em, .ivps em, .ivbiz em { font-style: normal; color: var(--muted); font-size: 13px; }
+.ivfix > button { border-radius: 99px; padding: 7px 18px; }
+dl.ivin { display: grid; grid-template-columns: repeat(3, auto 1fr); gap: 4px 14px; margin: 18px 0 4px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13.5px; max-width: 980px; } dl.ivin dt { color: var(--muted); } dl.ivin dd { margin: 0; color: var(--ink); font-weight: 600; } dl.ivin small { font-weight: 400; color: var(--muted); font-size: 12px; }
+.ivtext { font-size: 13px; color: var(--ink); font-weight: 600; margin-top: 18px; max-width: 980px; } .ivtext small { font-weight: 400; color: var(--muted); } .ivtext textarea { margin-top: 6px; font-weight: 400; }
+.ivtwo { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px 40px; } .ivtwo .ivh { margin-top: 6px; }
+.ivtwo table.ivfact th { width: 34%; } .ivtwo table.ivfact td.t { width: 92px; }
+.ivbizs { display: grid; gap: 10px; } .ivbiz { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; display: grid; gap: 8px; min-width: 0; }
+.ivbiz .r { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; } .ivbiz .r > input { flex: 1 1 150px; width: auto; min-width: 0; } .ivbiz .r > span:not(.chg) { display: inline-flex; align-items: center; gap: 5px; } .ivbiz [data-b="share"] { width: 72px; text-align: right; }
+.ivbiz [data-b="code"], #ivAb { flex: 0 1 150px !important; font-family: var(--mono); } .ivbiz .chg { color: var(--text); } .ivbiz .chg b { color: var(--ink); } .ivbiz .chg small { color: var(--muted); }
+.ivbiz .tags { gap: 4px 16px; } .ivbiz .tags label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); cursor: pointer; } .ivbiz .tags input { width: auto; margin: 0; }
+table.ivprom select { min-width: 92px; padding: 5px 8px; }
+.ivtwoq { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 8px; max-width: 980px; margin-bottom: 8px; }
+.ivps { display: flex; flex-wrap: wrap; gap: 4px 40px; } .ivps label { font-weight: 600; color: var(--ink); } .ivps label small { display: block; font-weight: 400; color: var(--muted); margin-top: 4px; max-width: 320px; } .ivps select { min-width: 190px; }
+.ivleft2 { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 18px; font-size: 13px; } .ivleft2 b { color: var(--warn); } .ivleft2 > span { color: var(--text); } .ivleft2 > span::before { content: "· "; color: var(--muted); }
+.ivlocked { margin-top: 18px; padding: 12px 14px; background: var(--good-bg); border-radius: 4px; font-size: 13.5px; color: var(--ink); }
+.ivai { line-height: 1.8; max-width: 980px; color: var(--ink); }
+
+@container (max-width: 880px) {
+  .ivbody { grid-template-columns: minmax(0, 1fr); gap: 14px; padding-left: 0; } .ivmine { border-left: 0; padding-left: 0; max-width: 620px; }
+  .ivtwo { grid-template-columns: minmax(0, 1fr); } dl.ivin { grid-template-columns: auto 1fr; }
+}
+@container (max-width: 620px) {
+  .ivitem > summary { flex-wrap: wrap; } .ivitem > summary .q { order: 5; flex-basis: 100%; padding-left: 32px; } .ivitem > summary .g { margin-left: auto; }
+  table.ivfact, table.ivfact tbody, table.ivfact tr, table.ivfact th, table.ivfact td { display: block; width: auto !important; } table.ivfact tr { padding: 8px 0; } table.ivfact tr + tr { border-top: 1px solid var(--line); } table.ivfact tr + tr > * { border-top: 0; }
+  table.ivfact th, table.ivfact td { padding: 0; } table.ivfact td.t { text-align: left; margin-top: 4px; } td.t .evbtn { margin: 0 6px 0 0; } .ivck { display: inline-block; margin: 0 8px 0 0; }
+  .ivtwoq { grid-template-columns: minmax(0, 1fr); } .ivdrop { flex-wrap: wrap; }
+  table.ivprom, table.ivprom tbody, table.ivprom tr, #invTab table.ivprom td { display: block; min-width: 0; } table.ivprom tr:first-child { display: none; } table.ivprom tr { padding: 10px 0; border-bottom: 1px solid var(--line); }
+  #invTab table.ivprom td { border: 0; padding: 2px 0; text-align: left; white-space: normal; } #invTab table.ivprom td:nth-child(n + 4) { display: inline-block; margin: 6px 12px 0 0; vertical-align: middle; }
+}
+@container (max-width: 420px) {
+  #invTab table.ivloans th, #invTab table.ivloans td { padding-left: 4px; padding-right: 4px; font-size: 12.5px; } #invTab table.ivloans td:first-child { white-space: normal; word-break: break-all; }
+}
+@media (max-width: 760px) { #invTab table.ivfound th, #invTab table.ivfound td, #invTab table.ivlist th, #invTab table.ivlist td { padding-left: 5px; padding-right: 5px; } }
+@media (max-width: 1000px) { body.evopen #invTab { margin-right: auto; padding-bottom: 64vh; } }

@@ -1,0 +1,1863 @@
+"""㉙ 투자 케이스 — 발행일에 알 수 있던 공시만으로 사실을 모으고, 판단을 적어 고정한 뒤 결과와 맞춰 본다 (PC 대시보드 · 별도 사이트).
+
+순서: 회차 고르기 → 사실 모으기(자동) → 등급·판단·확률 적기(직접) → 고정(시각이 남고 프로그램이 고치기를 거절) → AI 판단·결과·채점 열림 → 놓친 것
+- 사실은 모두 dart.asof(발행일) 안에서 모은다. 발행일 뒤에 접수된 공시가 근거로 섞이면 저장하지 않는다.
+- ④~⑦의 판정(빨강·노랑)은 가져오지 않는다. 원문에 적힌 글과 숫자, 그 자리만 옮긴다.
+- 등급이 없는 회사의 할인율을 지어내지 않는다. 계산값이 발행가와 같아지는 '본전 할인율'을 구해 실제 차입이자율 옆에 놓는다.
+- AI 판단과 결과는 봉해 둔다. 고정하기 전에는 봉한 시각과 지문만 보인다.
+기록은 사례마다 파일 하나 — PC 대시보드는 data/invest 폴더, 별도 사이트(build_web.py --site=invest)는 그 브라우저의 저장소(IndexedDB)에
+같은 꼴로 둔다. 둘 사이는 내보내기 · 가져오기로 옮긴다. 대시보드 웹판(cb-review)에는 이 파일도 화면도 싣지 않는다.
+"""
+import base64
+import copy
+import datetime as dt
+import hashlib
+import html
+import json
+import re
+from pathlib import Path
+from urllib.parse import quote
+
+import requests
+
+import balance
+import dart
+import engine
+import funds
+import listing
+import market
+import notes
+import onboard as O
+import pubrate
+import repay
+import screen
+import segment
+
+HOME = Path(__file__).resolve().parent / "data" / "invest"
+EOK = 1e8
+
+GROUPS = {"A": "회사가 버티나", "B": "사람을 믿을 수 있나", "C": "조건이 좋은가", "D": "회수할 수 있나"}
+ITEMS = [
+    ("1", "A", "상환 능력", "1년 안에 갚을 돈을 지금 가진 현금과 영업에서 들어오는 현금으로 갚을 수 있나"),
+    ("2", "A", "상장 유지", "관리종목·상장폐지 요건에 가까운가, 거래소 조치가 있었나"),
+    ("3", "A", "사업 전망", "2~3년 뒤(전환할 때)에 매출과 이익이 나아질 사업인가"),
+    ("4", "A", "회계의 질", "감사의견·감사인 교체·내부회계·다시 낸 보고서에 걸리는 것이 있나"),
+    ("5", "A", "우발채무·특수관계자", "장부 밖에서 갚을 돈, 대주주 쪽과 오간 돈이 있나"),
+    ("6", "B", "대주주·경영진", "주인과 대표가 자주 바뀌었나, 새 주인은 누구이고 얼마나 가졌나"),
+    ("7", "B", "자금 용도", "이번 돈은 어디에 쓰나, 지난번에 받은 돈은 적은 대로 썼나"),
+    ("8", "C", "발행 조건", "상환권 · Put 2년 안 · Call 30% 이하 · 리픽싱 한도 70% · 이자율"),
+    ("9", "C", "담보·보증", "이 사채에 담보나 보증이 있나, 회사 자산은 이미 잡혀 있나"),
+    ("10", "C", "같이 들어오는 투자자", "누가 같이 넣나, 회사나 대주주와 어떤 사이인가"),
+    ("11", "D", "시장에서 팔기", "전환한 주식을 시장에서 며칠 만에 팔 수 있나"),
+    ("12", "D", "기존 메자닌 물량", "먼저 나간 전환사채가 주식으로 바뀌면 얼마나 쏟아지나"),
+]
+NAME = {n: t for n, _, t, _ in ITEMS}
+GRADES = ("좋음", "보통", "나쁨", "확인 못 함")
+DECIDE = ("넣는다", "안 넣는다", "조건을 바꾸면 넣는다")
+GATE = ("1", "2", "6")
+MARKS = ("지킴", "어김", "모름")
+BASE_UP = 71.6
+P_UP = "전환가를 한 번이라도 넘을 확률"
+P_LOSS = "돌려받지 못할 확률"
+_KST = dt.timezone(dt.timedelta(hours=9))
+_sq = O._sq
+
+
+def _now():
+    return dt.datetime.now(_KST).replace(tzinfo=None).isoformat(timespec="seconds")
+
+
+def pick(vers):
+    """같은 회차의 판들 [{rc, date(접수일), pay(납입일)}] → (쓸 판, 처음 판). 납입일까지 나온 마지막 판을 쓴다 — 납입 뒤에 고친 판은
+    발행일에 알 수 없던 것이다. 납입일이 미뤄졌으면 미뤄진 납입일로 본다."""
+    xs = sorted(vers, key=lambda r: r["rc"])
+    if not xs:
+        return None, None
+    ok = [r for r in xs if r.get("pay") and r["date"] <= r["pay"]]
+    return (ok[-1] if ok else xs[0]), xs[0]
+
+
+def _coded_rows(x, code):
+    """그 꼬리표가 든 줄들 → [{꼬리표: 글}]."""
+    out = []
+    for row in O._rows(x or ""):
+        d = {c: t for c, t, _ in row if c}
+        if code in d:
+            out.append(d)
+    return out
+
+
+def _unit_of(nums, total):
+    """표의 합이 권면총액과 맞는 단위 (원 · 천원 · 백만원). 어느 것도 맞지 않으면 None — 짐작하지 않는다."""
+    s = sum(n for n in nums if n)
+    return next((k for k in (1.0, 1e3, 1e6) if s and total and abs(s * k - total) <= max(total * 0.005, k)), None)
+
+
+def investors(x):
+    """발행 대상자 표 → [{name, rel, amount(원, 단위를 모르면 None), raw, why}]. 표가 없으면 None."""
+    rows = _coded_rows(x, "ISSU_NM")
+    if not rows:
+        return None
+    total = dart.num(next((d["DNM_SUM"] for d in _coded_rows(x, "DNM_SUM")), None))
+    rows = [d for d in rows if not O._none(d["ISSU_NM"]) and _sq(d["ISSU_NM"]) not in ("합계", "계", "소계")]
+    k = _unit_of([dart.num(d.get("ISSU_AMT")) for d in rows], total)
+    clean = lambda t: "" if O._none(t) else re.sub(r"\s+", " ", t).strip()
+    return [{"name": clean(d["ISSU_NM"]), "rel": clean(d.get("RLT")), "raw": clean(d.get("ISSU_AMT")), "why": clean(d.get("ISSU_SLT")), "hist": clean(d.get("ISSU_HST")),
+             "etc": clean(d.get("ISSU_ETC")), "amount": dart.num(d.get("ISSU_AMT")) * k if k and dart.num(d.get("ISSU_AMT")) is not None else None} for d in rows]
+
+
+_FUND_HEAD = r"본\s*건\s*(?:펀드|집합투자기구|투자신탁)\s*(?:제\s*)?(\d+)\s*[’'”\"」』]?\s*(?:이?라\s*함은|[:：]|(?<=\s)(?=[^()]{2,60}?(?:투자신탁|사모펀드)))"
+
+
+def fund_names(x):
+    """신탁업자 이름으로 들어온 펀드의 풀이 ('본건 펀드1 : ○○ 일반사모투자신탁' · '‘본건 펀드1’이라 함은 … “○○”을 말한다' · 표로 '본건 펀드 1 | ○○투자신탁 | 운용사') → {번호: 이름}."""
+    p = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", (x or "").replace("&cr;", " "))))
+    out, ms = {}, list(re.finditer(_FUND_HEAD, p))
+    for m, nxt in zip(ms, [q.start() for q in ms[1:]] + [len(p)]):
+        t = re.split(r"[을를]\s*말한다|【|주\s*\d+\s*\)|[‘“「『]\s*본\s*건", p[m.end():min(nxt, m.end() + 420)])[0]
+        q = re.findall(r"[“\"『]([^”\"』]{4,80})[”\"』]?", t)
+        name = (q[-1] if q else t).strip(" ·,.-‘“'\"")
+        name = re.sub(r"(?<=[호탁)])\s+\S{0,20}?자산운용.*$", "", name)
+        if re.search(r"펀드|신탁|투자", name) and len(name) <= 90:
+            out.setdefault(int(m.group(1)), name)
+    return out
+
+
+_BACK = (("1", "대표이사(대표조합원)"), ("2", "업무집행자(업무집행조합원)"), ("3", "최대주주(최대출자자)"))
+
+
+def backers(x):
+    """조합 · 법인 투자자의 '기본정보' 표 → [{name, count(출자자 수 글), people: [(구실, 이름, 지분 글)]}] — 뒤에 누가 있는지."""
+    out = []
+    for row in O._rows(x or ""):
+        d = {c: t for c, t, _ in row if c}
+        if "BAS_NAME" in d:
+            out.append({"name": d["BAS_NAME"], "count": "" if O._none(d.get("BAS_CNT")) else d["BAS_CNT"], "people": []})
+        for n, role in _BACK:
+            if out and not O._none(d.get("BAS_NAM" + n)):
+                out[-1]["people"].append((role, d["BAS_NAM" + n], "" if O._none(d.get("BAS_RAT" + n)) else d["BAS_RAT" + n]))
+    return [b for b in out if not O._none(b["name"])]
+
+
+def overhang(x):
+    """'미상환 주권 관련 사채권' 표 → {rows: [{name, bal, price, shares, term}], shares(이번 것까지 주식 수), issued(발행주식 총수), rate(%)}. 없으면 None."""
+    rows, tot = _coded_rows(x, "DEB_KND"), _coded_rows(x, "TOT_STK")
+    if not rows and not tot:
+        return None
+    last = {k: v for d in (tot, _coded_rows(x, "ISSU_TOT"), _coded_rows(x, "ISSU_STK_RT")) if d for k, v in d[-1].items()}
+    return {"rows": [{"name": d["DEB_KND"], "bal": dart.num(d.get("BAL_AMT")), "price": dart.num(d.get("EXE_MN")), "shares": dart.num(d.get("EXE_STK")), "term": d.get("EXE_DT", "")}
+                     for d in rows if not O._none(d["DEB_KND"])],
+            "shares": dart.num(last.get("TOT_STK")), "issued": dart.num(last.get("ISSU_TOT")), "rate": dart.num(last.get("ISSU_STK_RT"))}
+
+
+def use_plan(x):
+    """발행결정의 '자금 사용 계획' 표 → [(목적, 세부 내용, 금액 원)]."""
+    u = next((O._UNIT.search(d["WON"]) for d in _coded_rows(x, "WON")), None)
+    k = O._UNIT_K.get(_sq(u.group(1))) if u else None
+    out = []
+    for n in range(1, 10):
+        for d in _coded_rows(x, f"FND{n}_PPS"):
+            v = dart.num(d.get(f"FND{n}_AMTT"))
+            if not O._none(d[f"FND{n}_PPS"]):
+                out.append((d[f"FND{n}_PPS"], "" if O._none(d.get(f"FND{n}_DTL")) else d[f"FND{n}_DTL"], v * k if v is not None and k else None))
+    return out
+
+
+def quarter(x):
+    """분기·반기보고서 손익계산서의 누적 칸 → {'C'|'S': {rev|op|ni: (올해 누적, 작년 같은 기간 누적, 글, 글)}}.
+    머리에 '3개월 | 누적 | 3개월 | 누적'이 적힌 표만 읽는다 — 칸의 뜻을 모르는 표에서 세 달치를 누적으로 잘못 읽지 않으려고."""
+    out = {}
+    for m in O._GROUP.finditer(x or ""):
+        cls = re.search(r'ACLASS="([^"]*)"', m.group(1))
+        k = cls and O._XB.match(cls.group(1))
+        tabs = O._TABLE.findall(m.group(2)) if k and k.group(1) == "IS" else []
+        u = O._UNIT.search(notes._cell(tabs[0])) if len(tabs) > 1 else None
+        mult = O._UNIT_K.get(_sq(u.group(1))) if u else None
+        if not mult:
+            continue
+        basis = k.group(2) or O._old_basis(x, m.start())
+        for tab in tabs[1:]:
+            rows = O._rows(tab)
+            if not any([_sq(c[1]) for c in r if _sq(c[1]) in ("3개월", "누적")] == ["3개월", "누적"] * 2 for r in rows[:4]):
+                continue
+            for r in rows:
+                if len(r) != 5 or r[0][0]:
+                    continue
+                norm = _sq(O._NUMBERING.sub("", r[0][1]))
+                for key, _, kind, cre, lre in O._LINES:
+                    if key not in ("rev", "op", "ni") or not (re.search(cre, r[1][0] or "") or re.match(lre, norm)) or key in out.get(basis, {}):
+                        continue
+                    loss = not r[1][0] and bool(re.fullmatch(r"(?:영업|(?:연결)?(?:당기|반기|분기)?순)손실", norm))
+                    a, b = (O._amount(r[i][1], 'ANEGATED="Y"' in r[i][2]) for i in (2, 4))
+                    if a is None and b is None:
+                        continue
+                    a, b = (-v if loss and v and v > 0 else v for v in (a, b))
+                    out.setdefault(basis, {})[key] = (None if a is None else a * mult, None if b is None else b * mult, r[2][1], r[4][1])
+    return out
+
+
+def _file(cid):
+    if not re.fullmatch(r"c\d{3,}", str(cid or "")):
+        raise ValueError("기록 번호가 올바르지 않습니다.")
+    return HOME / f"{cid}.json"
+
+
+def _read(path, empty=None):
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else empty
+
+
+def _write(path, d):
+    HOME.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load(cid):
+    d = _read(_file(cid))
+    if d is None:
+        raise ValueError("그 번호의 기록이 없습니다.")
+    return d
+
+
+def _dropped():
+    return _read(HOME / "dropped.json", [])
+
+
+def _ids():
+    return sorted(p.stem for p in HOME.glob("c*.json") if re.fullmatch(r"c\d{3,}", p.stem))
+
+
+def _key(d):
+    return d["corp"]["code"], d["deal"]["kind"], str(d["deal"]["tm"])
+
+
+def guard(d, issue):
+    """근거로 단 공시가 모두 발행일까지 접수된 것인가 — 하나라도 뒤의 것이면 오류."""
+    stack, late = [d], issue.replace("-", "")
+    while stack:
+        v = stack.pop()
+        if isinstance(v, dict):
+            rc = v.get("rc")
+            if isinstance(rc, str) and re.match(r"\d{8}", rc) and rc[:8] > late:
+                raise ValueError(f"발행일 뒤에 접수된 공시({rc})가 근거로 섞여 저장하지 않았습니다.")
+            stack += list(v.values())
+        elif isinstance(v, (list, tuple)):
+            stack += list(v)
+
+
+def create(case):
+    """새 기록 → 번호. 같은 회차가 있으면 그 번호를 돌려준다."""
+    guard(case, case["deal"]["issue"])
+    for cid in _ids():
+        if _key(load(cid)) == _key(case):
+            return cid
+    gone = next((g for g in _dropped() if (g["code"], g["kind"], str(g["tm"])) == _key(case)), None)
+    if gone:
+        raise ValueError(f"{gone['at'][:10]}에 뺀 회차입니다 (까닭: {gone['why']}).")
+    n = max([int(i[1:]) for i in _ids() + [g["id"] for g in _dropped()]] + [0]) + 1
+    cid = f"c{n:03d}"
+    _write(_file(cid), {"id": cid, "made": _now(), **case, "checked": case.get("checked") or {}, "mine": {}, "locked": None, "after": {}})
+    return cid
+
+
+_TEXT = {"cond_why", "growth", "terms", "wrong"}
+
+
+def _clean_mine(new):
+    """화면에서 온 칸만, 정해진 값만 받는다."""
+    out = {}
+    for k, v in (new or {}).items():
+        if k == "grade":
+            if any(n not in NAME or (g and g not in GRADES) for n, g in v.items()):
+                raise ValueError("등급은 좋음 · 보통 · 나쁨 · 확인 못 함 가운데 하나입니다.")
+            out[k] = {n: g for n, g in v.items() if g}
+        elif k == "why":
+            out[k] = {n: str(t)[:600] for n, t in v.items() if n in NAME}
+        elif k == "two":
+            out[k] = [{"no": str(t.get("no") or ""), "why": str(t.get("why") or "")[:600]} for t in v[:2]]
+        elif k in ("p_up", "p_loss"):
+            if v in (None, ""):
+                out[k] = None
+                continue
+            p = float(v)
+            if not 0 <= p <= 100:
+                raise ValueError("확률은 0~100 사이의 숫자로 적어 주세요.")
+            out[k] = p
+        elif k == "decide":
+            if v and v not in DECIDE:
+                raise ValueError("판단은 넣는다 · 안 넣는다 · 조건을 바꾸면 넣는다 가운데 하나입니다.")
+            out[k] = v
+        elif k == "promise":
+            out[k] = {str(i): m for i, m in v.items() if m in MARKS}
+        elif k == "biz":
+            out[k] = [{"name": str(b.get("name") or "")[:60], "share": _numeric(b.get("share")), "code": str(b.get("code") or "")[:20], "label": str(b.get("label") or "")[:60],
+                       "chg": _numeric(b.get("chg")), "earn": bool(b.get("earn")), "move": bool(b.get("move")), "fund": bool(b.get("fund"))} for b in v[:3]]
+        elif k == "abroad":
+            out[k] = {"code": str(v.get("code") or "")[:20], "label": str(v.get("label") or "")[:60], "chg": _numeric(v.get("chg"))}
+        elif k in _TEXT:
+            out[k] = str(v or "")[:2000]
+        else:
+            raise ValueError(f"모르는 칸입니다: {k}")
+    return out
+
+
+def _numeric(v):
+    try:
+        return None if v in (None, "") else float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _open_case(cid):
+    d = load(cid)
+    if d.get("locked"):
+        raise ValueError(f"{d['locked']['at'].replace('T', ' ')}에 판단을 고정한 기록이라 고칠 수 없습니다.")
+    return d
+
+
+def save(cid, new):
+    d = _open_case(cid)
+    for k, v in _clean_mine(new).items():
+        d["mine"][k] = {**(d["mine"].get(k) or {}), **v} if k in ("grade", "why", "promise") else v
+    d["saved"] = _now()
+    _write(_file(cid), d)
+    return d
+
+
+def unfilled(mine):
+    """고정하기 전에 채워야 할 칸."""
+    g, out = mine.get("grade") or {}, []
+    out += [f"{n}. {t} 등급" for n, _, t, _ in ITEMS if not g.get(n)]
+    two = [t for t in mine.get("two") or [] if t.get("no") in NAME and (t.get("why") or "").strip()]
+    if len({t["no"] for t in two}) < 2:
+        out.append("승패를 가를 2개와 그 이유")
+    if not (mine.get("cond_why") or "").strip():
+        out.append("왜 이 조건을 줬을까")
+    if not mine.get("decide"):
+        out.append("판단 (넣는다 · 안 넣는다 · 조건을 바꾸면 넣는다)")
+    elif mine["decide"] == DECIDE[2] and not (mine.get("terms") or "").strip():
+        out.append("바꿀 조건")
+    out += [t for k, t in (("p_up", P_UP), ("p_loss", P_LOSS)) if mine.get(k) is None]
+    if not (mine.get("wrong") or "").strip():
+        out.append("내가 틀린다면 이유")
+    return out
+
+
+def _canon(x):
+    """숫자 표기를 하나로 — 소수점 아래가 0인 수는 정수로 (브라우저가 파일을 읽고 쓰면 5000000000.0이 5000000000이 된다)."""
+    if isinstance(x, dict):
+        return {k: _canon(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_canon(v) for v in x]
+    return int(x) if isinstance(x, float) and x.is_integer() else x
+
+
+def _print(d):
+    """고정한 내용의 지문 — 숫자 표기가 달라도(5000000000.0 · 5000000000) 같은 지문."""
+    body = json.dumps(_canon([d["mine"], d["facts"], d["deal"]]), ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+
+
+def lock(cid):
+    d = load(cid)
+    if d.get("locked"):
+        raise ValueError("이미 고정한 기록입니다.")
+    miss = unfilled(d["mine"])
+    if miss:
+        raise ValueError("아직 빈칸이 있습니다: " + " · ".join(miss))
+    d["locked"] = {"at": _now(), "hash": _print(d)}
+    _write(_file(cid), d)
+    return d
+
+
+def mark(cid, key, state, value="", memo="", by="나"):
+    """사실 칸 하나의 원문 확인 — state: ok(맞음) · bad(다름, value에 고친 값) · ''(지움)."""
+    d = _open_case(cid)
+    if state not in ("ok", "bad", ""):
+        raise ValueError("확인 표시는 맞음 · 다름 가운데 하나입니다.")
+    if state:
+        d["checked"][str(key)[:120]] = {"s": state, "v": str(value)[:300], "memo": str(memo)[:300], "by": by, "at": _now()}
+    else:
+        d["checked"].pop(str(key)[:120], None)
+    _write(_file(cid), d)
+    return d
+
+
+def drop(cid, why):
+    d = load(cid)
+    if d.get("locked"):
+        raise ValueError("판단을 고정한 기록은 뺄 수 없습니다 — 틀린 것을 골라 지우지 않으려고 남겨 둡니다.")
+    if not (why or "").strip():
+        raise ValueError("빼는 까닭을 적어 주세요.")
+    gone = _dropped() + [{"id": cid, "name": d["corp"]["name"], "code": d["corp"]["code"], "kind": d["deal"]["kind"], "tm": d["deal"]["tm"], "issue": d["deal"]["issue"],
+                          "why": why.strip()[:200], "at": _now()}]
+    _write(HOME / "dropped.json", gone)
+    for p in (_file(cid), _seal_file(cid)):
+        p.unlink(missing_ok=True)
+
+
+def _seal_file(cid):
+    return _file(cid).with_suffix(".sealed")
+
+
+def _pack(data):
+    return base64.b64encode(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode("ascii")
+
+
+def _unpack(s):
+    return json.loads(base64.b64decode(s).decode("utf-8"))
+
+
+def seal(cid, what, data):
+    """AI 판단(ai)·결과(result)를 봉해 둔다. AI 판단을 먼저, 결과를 나중에 — 결과를 보고 적은 판단이 되지 않게."""
+    d, s = load(cid), _read(_seal_file(cid), {})
+    if what not in ("ai", "result"):
+        raise ValueError("봉할 수 있는 것은 AI 판단과 결과입니다.")
+    if what == "ai" and d.get("locked"):
+        raise ValueError("판단을 고정한 뒤에는 AI 판단을 봉할 수 없습니다.")
+    if what == "ai" and "result" in s:
+        raise ValueError("결과를 모은 뒤에는 AI 판단을 봉할 수 없습니다.")
+    if what == "result" and not d.get("locked") and "ai" not in s:
+        raise ValueError("AI 판단을 먼저 봉한 뒤에 결과를 봉합니다.")
+    body = _pack(data)
+    s[what] = {"at": _now(), "hash": hashlib.sha256(body.encode("ascii")).hexdigest()[:12], "body": body}
+    _write(_seal_file(cid), s)
+
+
+def after(cid, new):
+    """고정한 뒤에 적는 칸: 놓친 것, (봉해 둔 것이 없을 때) AI 판단, 돌려받지 못했는지 직접 확인한 것."""
+    d = load(cid)
+    if not d.get("locked"):
+        raise ValueError("판단을 고정한 뒤에 적는 칸입니다.")
+    for k, v in (new or {}).items():
+        if k == "missed":
+            d["after"][k] = str(v or "")[:4000]
+        elif k == "loss":
+            d["after"][k] = v if v in (True, False) else None
+        elif k == "ai" and "ai" not in _read(_seal_file(cid), {}):
+            c = _clean_mine({q: v.get(q) for q in ("decide", "p_up", "p_loss")})
+            d["after"][k] = {**c, "why": str(v.get("why") or "")[:4000], "at": _now()}
+        else:
+            raise ValueError(f"모르는 칸입니다: {k}")
+    _write(_file(cid), d)
+    return d
+
+
+def view(cid):
+    """화면에 보낼 기록. 고정하기 전에는 봉한 것의 시각과 지문만."""
+    d, s = load(cid), _read(_seal_file(cid), {})
+    out = {**{k: v for k, v in d.items() if k not in ("terms", "loan")}, "seal": {k: {"at": v["at"], "hash": v["hash"]} for k, v in s.items()}, "open": None, "score": None, "tampered": False,
+           "ratio": promises((d.get("facts") or {}).get("promise", {}).get("rows") or [], d["mine"].get("promise") or {}), "unfilled": unfilled(d["mine"])}
+    if d.get("locked"):
+        out["open"] = {k: _unpack(v["body"]) for k, v in s.items()}
+        out["tampered"] = _print(d) != d["locked"]["hash"]
+        out["score"] = score(d, out["open"])
+    return out
+
+
+def score(d, op):
+    """두 확률을 결과와 맞춰 본다 (브라이어 점수: (확률 − 결과)², 0이 만점 · 늘 50%라고 하면 0.25)."""
+    res, ai = op.get("result"), op.get("ai") or d["after"].get("ai") or {}
+    if not res:
+        return None
+    loss = d["after"].get("loss")
+    real = {"p_up": (res.get("touched") or {}).get("hit"), "p_loss": res.get("loss") if loss is None else loss}
+    return [{"key": k, "name": t, "real": real[k], "mine": d["mine"].get(k), "ai": ai.get(k), "base": base, "b_mine": brier(d["mine"].get(k), real[k]),
+             "b_ai": brier(ai.get(k), real[k]), "b_base": brier(base, real[k])} for k, t, base in (("p_up", P_UP, BASE_UP), ("p_loss", P_LOSS, None))]
+
+
+def cases():
+    rows, marks = [], {"mine": [], "ai": [], "base": []}
+    for cid in _ids():
+        v = view(cid)
+        rows.append({"id": cid, "name": v["corp"]["name"], "kind": v["deal"]["kind"], "tm": v["deal"]["tm"], "issue": v["deal"]["issue"], "locked": (v["locked"] or {}).get("at"),
+                     "left": len(v["unfilled"]), "decide": v["mine"].get("decide"), "score": v["score"]})
+        for r in v["score"] or []:
+            if r["b_mine"] is not None:
+                for k in marks:
+                    if r["b_" + k] is not None:
+                        marks[k].append(r["b_" + k])
+    return {"list": rows, "dropped": _dropped(), "sum": {k: {"n": len(b), "avg": sum(b) / len(b) if b else None} for k, b in marks.items()}}
+
+
+BUNDLE = "mezz-cases"
+_NEEDS = ("id", "corp", "deal", "facts", "mine", "checked", "locked", "after")
+
+
+def export_all():
+    """모든 기록 · 봉해 둔 것 · 뺀 기록을 파일 하나로. 봉해 둔 것은 봉한 그대로 싣는다 (파일을 열어도 글이 바로 보이지 않게)."""
+    ids = _ids()
+    return {"kind": BUNDLE, "ver": 1, "at": _now(), "cases": [load(c) for c in ids],
+            "sealed": {c: s for c in ids if (s := _read(_seal_file(c)))}, "dropped": _dropped()}
+
+
+def _touched(d):
+    """마지막으로 고친 때 — 만든 때 · 적은 칸 저장 · 원문 확인 표시 · 고정 가운데 가장 늦은 것."""
+    marks = [v.get("at") or "" for v in (d.get("checked") or {}).values() if isinstance(v, dict)]
+    return max([d.get("made") or "", d.get("saved") or "", (d.get("locked") or {}).get("at") or ""] + marks)
+
+
+def _same(a, b, but=("id",)):
+    """번호(와 but에 든 칸)를 빼고 같은 기록인가 — 숫자 표기 차이는 보지 않는다."""
+    body = lambda d: json.dumps(_canon({k: v for k, v in d.items() if k not in but}), ensure_ascii=False, sort_keys=True)
+    return body(a) == body(b)
+
+
+def _seal_ok(s):
+    """봉해 둔 것이 봉한 그대로인가 — 지문 = 봉한 글의 sha256 앞 12자리."""
+    return isinstance(s, dict) and set(s) <= {"ai", "result"} and all(
+        isinstance(v, dict) and isinstance(v.get("body"), str) and isinstance(v.get("at"), str)
+        and v.get("hash") == hashlib.sha256(v["body"].encode("ascii", "replace")).hexdigest()[:12] for v in s.values())
+
+
+def _merge_seals(mine, theirs):
+    """두 곳의 봉해 둔 것을 합친다. 같은 것이 둘이면 먼저 봉한 쪽."""
+    out = dict(mine)
+    for k, v in theirs.items():
+        if k not in out or v["at"] < out[k]["at"]:
+            out[k] = v
+    return out
+
+
+def _late_ai(seals, locked):
+    """고정한 뒤에 봉한 AI 판단은 쓰지 않는다 (AI 판단은 내 판단을 고정하기 전에 봉해 둔 것만 '먼저 적은 판단'이다)."""
+    if locked and "ai" in seals and seals["ai"]["at"] > locked["at"]:
+        return {k: v for k, v in seals.items() if k != "ai"}
+    return seals
+
+
+def _fits(d):
+    """가져온 기록의 꼴 — 번호 · 회사 · 회차 · 칸이 다 있는가."""
+    try:
+        _file(d["id"])
+        return all(k in d for k in _NEEDS) and all(isinstance(d[k], dict) for k in ("corp", "deal", "facts", "mine", "checked", "after")) \
+            and bool(_key(d)[0]) and bool(d["deal"].get("issue")) and (d["locked"] is None or isinstance(d["locked"], dict) and bool(d["locked"].get("hash")))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def _skip(out, d, why):
+    d = d if isinstance(d, dict) else {}
+    g = lambda x, k: (x if isinstance(x, dict) else {}).get(k)
+    out["skipped"].append({"id": str(d.get("id") or "")[:20], "name": str(g(d.get("corp"), "name") or "")[:60], "tm": str(g(d.get("deal"), "tm") or "")[:10], "why": why})
+
+
+def _moved(out, d, cid):
+    """고정한 뒤 바뀐 기록이면 알린다 (들이기는 한다 — 화면에도 지문이 다르다고 뜬다)."""
+    if d.get("locked") and _print(d) != d["locked"]["hash"]:
+        out["warn"].append(f"{cid} {d['corp'].get('name') or ''} 제{d['deal'].get('tm')}회 — 판단을 고정한 뒤 바뀐 기록입니다 (지문이 다름).")
+
+
+def import_all(b):
+    """내보낸 파일을 더한다 → {added, replaced, same, skipped: [{id, name, tm, why}], warn}.
+
+    같은 회차(회사 · 종류 · 회차)끼리 맞춘다. 고정한 기록은 바꾸지 않고, 고정하지 않은 기록은 고정한 쪽이나 나중에 고친 쪽으로 바꾼다.
+    번호가 겹치는데 다른 회차면 새 번호를 준다 (뺀 번호도 다시 쓰지 않는다). 이 기기에서 뺀 회차는 다시 들이지 않는다.
+    발행일 뒤 공시가 근거로 섞인 기록과 봉인이 깨진 기록은 들이지 않는다."""
+    if not isinstance(b, dict) or b.get("kind") != BUNDLE:
+        raise ValueError("투자 케이스에서 내보낸 파일이 아닙니다.")
+    if b.get("ver") != 1:
+        raise ValueError("이 프로그램이 읽지 못하는 판의 파일입니다 — 사이트나 대시보드를 새로 받아 주세요.")
+    out = {"added": [], "replaced": [], "same": [], "skipped": [], "warn": []}
+    have = {_key(load(c)): c for c in _ids()}
+    gone = {(g["code"], g["kind"], str(g["tm"])) for g in _dropped()}
+    sealed = b.get("sealed") if isinstance(b.get("sealed"), dict) else {}
+    news = []
+    for d in b.get("cases") if isinstance(b.get("cases"), list) else []:
+        if not _fits(d):
+            _skip(out, d, "기록 형식이 맞지 않음")
+            continue
+        try:
+            guard({k: v for k, v in d.items() if k != "after"}, d["deal"]["issue"])
+        except ValueError as ex:
+            _skip(out, d, str(ex))
+            continue
+        s = sealed.get(d["id"]) or {}
+        if not _seal_ok(s):
+            _skip(out, d, "봉해 둔 것의 지문이 맞지 않음")
+            continue
+        k = _key(d)
+        if k in gone:
+            _skip(out, d, "이 기기에서 뺀 회차")
+            continue
+        cid = have.get(k)
+        if cid is None:
+            news.append(("case", d, s))
+            continue
+        here, seal_here = load(cid), _read(_seal_file(cid), {})
+        if here.get("locked"):
+            if not d.get("locked") or not _same(here, d, ("id", "after")):
+                _skip(out, d, "이 기기에서 판단을 고정한 기록")
+                continue
+            both = _late_ai(_merge_seals(seal_here, s), here["locked"])
+            mine_after = here.get("after") or {}
+            after = {**{k: v for k, v in (d.get("after") or {}).items() if not ("ai" in both and k == "ai")},
+                     **{k: v for k, v in mine_after.items() if v not in (None, "")}}
+            if _canon(after) == _canon(mine_after) and both == seal_here:
+                out["same"].append(cid)
+                continue
+            _write(_file(cid), {**here, "after": after})
+            if both:
+                _write(_seal_file(cid), both)
+            out["replaced"].append(cid)
+            continue
+        if _same(here, d):
+            both = _merge_seals(seal_here, s)
+            if both != seal_here:
+                _write(_seal_file(cid), both)
+                out["replaced"].append(cid)
+            else:
+                out["same"].append(cid)
+            continue
+        if not d.get("locked") and _touched(d) <= _touched(here):
+            _skip(out, d, "이 기기의 기록이 더 나중에 고친 것")
+            continue
+        both = _late_ai(_merge_seals(seal_here, s), d.get("locked"))
+        _write(_file(cid), {**d, "id": cid})
+        if both:
+            _write(_seal_file(cid), both)
+        _moved(out, d, cid)
+        out["replaced"].append(cid)
+    keys = set(have) | {_key(d) for _, d, _ in news}
+    for g in b.get("dropped") if isinstance(b.get("dropped"), list) else []:
+        try:
+            gk = (str(g["code"]), str(g["kind"]), str(g["tm"]))
+            _file(g["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if gk in gone:
+            continue
+        if gk in keys:
+            out["warn"].append(f"{g.get('name') or ''} 제{g['tm']}회 — 저쪽에서 뺀 회차지만 이 기기에는 기록이 있어 그대로 둡니다.")
+            continue
+        gone.add(gk)
+        news.append(("drop", {k: g.get(k) for k in ("id", "name", "code", "kind", "tm", "issue", "why", "at")}, None))
+    used, free, drops = set(_ids()) | {g["id"] for g in _dropped()}, [], []
+    for item in news:
+        free.append(item[1]["id"] not in used)
+        used.add(item[1]["id"])
+    final = [(x, x[1]["id"]) for x, f in zip(news, free) if f]
+    for x, f in zip(news, free):
+        if not f:
+            final.append((x, f"c{max(int(i[1:]) for i in used) + 1:03d}"))
+            used.add(final[-1][1])
+    for (kind, d, s), cid in final:
+        if kind == "drop":
+            drops.append({**d, "id": cid})
+            continue
+        _write(_file(cid), {**d, "id": cid})
+        if s:
+            _write(_seal_file(cid), s)
+        _moved(out, d, cid)
+        out["added"].append(cid)
+    if drops:
+        _write(HOME / "dropped.json", _dropped() + drops)
+    return out
+
+
+def mix(biz):
+    """사업마다 [{name, share(%), chg(%)}] → 매출 비중으로 가중한 등락률. 지수가 없는 사업이 있으면 내지 않는다."""
+    xs = [b for b in biz or [] if b.get("share")]
+    none = [b["name"] for b in xs if b.get("chg") is None]
+    w = sum(b["share"] for b in xs)
+    if not xs or none:
+        return {"avg": None, "share": w or None, "why": f"업종지수가 없는 사업이 있습니다: {' · '.join(none)}" if none else "사업별 매출 비중이 없습니다"}
+    return {"avg": sum(b["share"] * b["chg"] for b in xs) / w, "share": w, "why": None}
+
+
+def promises(rows, marks):
+    """약속 줄과 표시(직접 표시가 자동 표시보다 먼저) → 지킨 비율. 확인한 약속이 3건이 안 되면 비율을 내지 않는다."""
+    got = [m for m in ((marks or {}).get(r["id"]) or r.get("auto") for r in rows) if m in ("지킴", "어김")]
+    kept = got.count("지킴")
+    return {"kept": kept, "seen": len(got), "ratio": kept / len(got) if len(got) >= 3 else None}
+
+
+def brier(p, real):
+    return None if p is None or real is None else (float(p) / 100 - (1.0 if real else 0.0)) ** 2
+
+
+def flow(face, hist, table=None, issue=None):
+    """발행액이 어디로 갔나 → {conv 전환, back 취득·상환, left 잔액, gap 공시 없이 줄어든 금액, steps}. hist = dart.history,
+    table = 정기보고서 미상환 표의 {date, balance}. 마지막 공시 뒤의 표에서 잔액이 더 적으면 그 차이는 까닭을 모르므로 gap에 둔다."""
+    bal, conv, back, steps, last = face, 0.0, 0.0, [], issue or ""
+    for h in sorted((h for h in hist if h["type"] in ("conversion", "buyback")), key=lambda h: (h["date"] or "", h["rcept_no"])):
+        b = h.get("balance")
+        if h["type"] == "buyback":
+            got = h.get("amount") if h.get("amount") is not None else (bal - b if b is not None else 0.0)
+            b = bal - got if b is None else b
+            back += got
+            conv += max(bal - got - b, 0.0)
+        elif b is None:
+            continue
+        else:
+            got = max(bal - b, 0.0)
+            conv += got
+        steps.append({"type": h["type"], "date": h["date"], "rc": h["rcept_no"], "amount": got, "left": b, "why": h.get("reason")})
+        bal, last = b, h["date"] or last
+    gap = 0.0
+    if table and table.get("balance") is not None and table["date"] >= last and table["balance"] < bal:
+        gap, bal = bal - table["balance"], table["balance"]
+    return {"face": face, "conv": conv, "back": back, "left": bal, "gap": gap, "steps": steps}
+
+
+def touched(px, strikes, start, end):
+    """전환할 수 있던 동안(start~end) 종가가 그날의 전환가를 넘은 적이 있나. px = [(날짜, 그때 단위의 종가)], strikes = [(적용일, 전환가)].
+    → {hit: True·False·None(주가 없음), date, close, strike, days(넘은 날 수), best: (날짜, 종가÷전환가), n(본 날 수)}"""
+    rows, ks = sorted(p for p in px if start <= p[0] <= end), sorted(strikes)
+    at = lambda d: next((k for t, k in reversed(ks) if t <= d), ks[0][1] if ks else None)
+    xs = [(d, c, at(d)) for d, c in rows if at(d)]
+    if not xs:
+        return {"hit": None, "n": 0}
+    over = [x for x in xs if x[1] > x[2]]
+    best = max(xs, key=lambda x: x[1] / x[2])
+    out = {"hit": bool(over), "n": len(xs), "days": len(over), "best": (best[0], best[1] / best[2]), "last": xs[-1][0]}
+    return {**out, "date": over[0][0], "close": over[0][1], "strike": over[0][2]} if over else out
+
+
+_NEED = ["발행일", "만기일", "발행총액", "최초전환가격", "표면이자율", "만기이자율"]
+
+
+def holes(f, fixed=None):
+    """이론가치에 들어가는 조건 가운데 원문에서 읽지 못해 기본값이거나 빈 칸 → [이름]. 직접 넣은 값(fixed)이 있으면 채워진 것으로 본다."""
+    on = lambda k: k in f and (f[k].get("value") is not None or f[k].get("conf") == "low")
+    bad = lambda k: (f.get(k) or {}).get("value") is None or f[k].get("conf") == "low" or any(e.get("text") == "" for e in f[k].get("evidence") or [])
+    soft = lambda *ks: [k for k in ks if k in f]
+    table = lambda k: bool((f.get(k) or {}).get("value")) and all(r for _, r in f[k]["value"])
+    need = list(_NEED)
+    if on("Put초일"):
+        need += ["Put초일", *soft("Put말일", "Put연회수"), *([] if table("Put일정") else ["YTP"])]
+    if on("Call초일"):
+        need += ["Call초일", "Call말일", *soft("Call연회수"), "Call한도", "YTC"]
+    if (f.get("상하향조정") or {}).get("value") in ("하", "상하"):
+        need += [*soft("전환가조정연회수"), "Refix최소"]
+    return [k for k in need if k not in (fixed or {}) and bad(k)]
+
+
+PARTS = ("일반사채", "전환권", "Put", "Call")
+_NO_EVEN = (("발행가를 넘음", "할인율을 무위험 이자율보다 60%p 높게 올려도 계산값이 발행액보다 큽니다 (전환권 가치가 커서 할인율로 맞출 수 없음)"),
+            ("발행가에 못 미침", "할인율을 무위험 이자율보다 3%p 낮게 내려도 계산값이 발행액보다 작습니다 (발행액이 이론가치보다 큼)"))
+
+
+def worth(f, S, sigma, rf, loan, fixed=None):
+    """조건의 값 — 발행일에 발행액과 이론가치가 같아지는 할인율(본전 할인율, 연 %)과 그때의 구성요소.
+    loan = 회사의 실제 차입이자율(%). 있으면 그 이자율로도 계산해 나란히 놓는다 (없으면 None — 지어내지 않는다)."""
+    miss = holes(f, fixed)
+    if miss:
+        raise ValueError("원문에서 읽지 못한 조건이 있어 계산을 멈췄습니다: " + " · ".join(miss))
+    f = copy.deepcopy(f)
+    for k, v in (fixed or {}).items():
+        f[k] = {"value": v, "conf": "high"}
+    face, day = f["발행총액"]["value"], f["발행일"]["value"]
+    f["현조정행사가격"], f["잔여총액"] = {"value": f["최초전환가격"]["value"]}, {"value": face}
+    run = lambda rd: screen.value_state(screen._state(f, day, "CB", S, sigma, rf, rd))
+    parts = lambda r: {k: r.get(k) or 0.0 for k in PARTS}
+    s, why = screen.implied_spread(f, day, "CB", S, sigma, rf, face)
+    why = next((t for w, t in _NO_EVEN if w in (why or "")), why)
+    T = engine.yf(dt.date.fromisoformat(day), dt.date.fromisoformat(f["만기일"]["value"]))
+    out = {"face": face, "S": S, "sigma": sigma, "rf": screen._par(engine.RF_TENORS, rf, T), "T": T, "even": None, "why": why, "parts": None, "at_loan": None}
+    if s is not None:
+        r = run(screen.rd_from_spread(rf, s))
+        out.update(even=out["rf"] + s * 100, parts=parts(r), total=r["전체가치"])
+    if loan is not None:
+        r = run([loan] * len(engine.RD_TENORS))
+        out["at_loan"] = {"rate": loan, "total": r["전체가치"], "parts": parts(r)}
+    return out
+
+
+_ev, _mark = listing._ev, listing._mark
+
+
+def _won(v):
+    if v is None:
+        return "-"
+    x = abs(v) / EOK
+    t = f"{abs(v) / 1e4:,.0f}만원" if 0 < x < 1 else f"{x:,.0f}억원" if x >= 100 else re.sub(r"\.0$", "", f"{x:,.1f}") + "억원"
+    return ("-" if v < 0 else "") + t
+
+
+def _num(v):
+    return re.sub(r"\.0+$", "", f"{v:,.2f}")
+
+
+def _shares(v):
+    return f"{v / 1e4:,.0f}만주" if v >= 1e4 else f"{v:,.0f}주"
+
+
+def _pct(v, n=1):
+    return re.sub(r"\.0+$", "", f"{v * 100:,.{n}f}") + "%"
+
+
+def _row(k, v, note="", ev=None):
+    return {"k": k, "v": v, "note": note, "ev": ev}
+
+
+def _out(rows, miss):
+    """같은 이름의 줄은 (2), (3)을 붙인다 — 확인 표시가 줄 이름에 달리므로."""
+    seen = {}
+    for r in rows:
+        n = seen[r["k"]] = seen.get(r["k"], 0) + 1
+        if n > 1:
+            r["k"] += f" ({n})"
+    return {"rows": rows, "miss": [m for m in miss if m]}
+
+
+def _rtitle(rep, part=""):
+    return rep["report_nm"] + (f" — {part}" if part else "")
+
+
+def _line_ev(rep, *lines):
+    """재무제표 줄들의 근거 — 칸에 적힌 글자 그대로."""
+    return _ev(rep["rcept_no"], _rtitle(rep), *[m for r in lines if r for m in O._rmarks(r)])
+
+
+def _series(st, key, n=3):
+    """재무제표 한 줄의 해마다 값 → '2021년 -5억원 · 2020년 48억원'. 외화거나 단위를 모르면 적힌 수 그대로."""
+    r = ((st or {}).get("rows") or {}).get(key)
+    if not r:
+        return None
+    say = O._cells_say(r) if r.get("unit") is None else [_won(v) for v in r["vals"]]
+    ys = [y["end"][:4] + "년" for y in st["years"]] + ["당기", "전기", "전전기"][len(st["years"]):]
+    return " · ".join(f"{y} {s}" for y, s, v in list(zip(ys, say, r["vals"]))[:n] if v is not None)
+
+
+def _two(c, key):
+    """사업보고서 별도·연결의 같은 줄."""
+    return {b: _series((c["sann"] or {}).get(b), key) for b in ("S", "C")}
+
+
+_BN = {"S": "별도", "C": "연결"}
+
+
+def _year_row(c, key, name, first="S"):
+    got = _two(c, key)
+    b = first if got[first] else "SC".replace(first, "")
+    if not got[b]:
+        return None
+    other = "C" if b == "S" else "S"
+    return _row(f"{name} (3년)", f"{_BN[b]} {got[b]}", f"{_BN[other]} {got[other]}" if got[other] else "",
+                _line_ev(c["ann"], *[c["sann"][q]["rows"].get(key) for q in (b, other) if c["sann"].get(q)]))
+
+
+def _interim(c):
+    """사업보고서 뒤에 나온 분기·반기보고서가 있는가."""
+    return c["rep"] and c["ann"] and c["rep"]["period"] > c["ann"]["period"]
+
+
+_DOUBT = re.compile(r"의문|불확실성")
+
+
+def going(c):
+    """최근 정기보고서(없으면 사업보고서)의 주석이 계속기업에 대한 의문 · 불확실성을 말하는가 → 사실 칸 한 줄. 볼 주석 절이 없으면 None."""
+    seen = []
+    for rep, x in ((c["rep"], c["rx"]), (c["ann"], c["ax"])):
+        s = (O.note_section(x, True) or O.note_section(x, False)) if rep and x else None
+        if not s or _rtitle(rep) in seen:
+            continue
+        a, b, name = s
+        seen.append(_rtitle(rep))
+        hs = O.note_heads(x, a, b)
+        i = next((k for k, h in enumerate(hs) if "계속기업" in _sq(h["title"])), None)
+        if i is not None:
+            h = hs[i]
+            t = O._note_text(x, h["pos"], hs[i + 1]["pos"] if i + 1 < len(hs) else b)
+            t = re.sub(r"^\s*" + re.escape(h["no"]) + r"\s*\.\s*" + re.escape(h["title"]) + r"\s*", "", t)
+            return _row("계속기업 불확실성", O._clip(t, 700), f"{_rtitle(rep)} 주석 {h['no']}. {h['title']}", _ev(rep["rcept_no"], _rtitle(rep), O._head_mark(x, h)))
+        said = [t.strip() for t in re.split(r"(?<=[다음함임됨])\s*\.", O._note_text(x, a, b)) if "계속기업" in t and _DOUBT.search(t)]
+        if said:
+            return _row("계속기업 불확실성", O._clip(" … ".join(t[-400:] for t in said[:3]), 700), f"{_rtitle(rep)} {name} — 제목 없이 글 속에 적힘",
+                        _ev(rep["rcept_no"], _rtitle(rep), *[_mark(None, O._snip(t[-400:], 40), sec=[name]) for t in said[:3]]))
+    return _row("계속기업 불확실성", "적힌 글을 찾지 못함", f"{' · '.join(seen)} 주석에서 ‘계속기업’을 의문이나 불확실성과 함께 말한 문장이 없음 — 감사의견의 강조사항(4번)도 같이 보세요") if seen else None
+
+
+def item1(c):
+    """상환 능력 — 갚을 돈과 들어오는 돈."""
+    rows, miss, sh, rep = [], [], c["sheet"], c["rep"]
+    base = rep["period"] if rep else ""
+    if not sh:
+        miss.append("재무상태표를 읽지 못했습니다 (최근 정기보고서)")
+    else:
+        sev = lambda *xs: _ev(rep["rcept_no"], _rtitle(rep, "재무상태표"), *[_mark(x["label"], x["raw"]) for x in xs if x])
+        tot = lambda xs: sum(x["v"] for x in xs)
+        each = lambda xs: " · ".join(f"{x['label']} {_won(x['v'])}" for x in xs)
+        if sh["cash"]:
+            con = f" · 연결 재무제표의 현금과 단기예금 {_won(sh['con'])}" if sh.get("con") is not None else ""
+            rows.append(_row("현금및현금성자산", _won(tot(sh["cash"])), f"{base} {sh['scope']}{con}", sev(*sh["cash"])))
+        else:
+            miss.append("재무상태표에서 현금및현금성자산 줄을 찾지 못했습니다")
+        if sh["near"]:
+            rows.append(_row("단기금융상품·예금", _won(tot(sh["near"])), each(sh["near"]), sev(*sh["near"])))
+        if sh["fin"]:
+            rows.append(_row("그 밖의 유동 금융자산", _won(tot(sh["fin"])), each(sh["fin"]) + " — 바로 쓸 수 없는 것이 섞였을 수 있음", sev(*sh["fin"])))
+        due = sh["debt"] + (sh["mez"].get("유동") or [])
+        rows.append(_row("1년 안에 갚거나 연장할 차입금", _won(tot(due)) if due else "적힌 줄 없음", each(due), sev(*due)))
+        if sh["mez"].get(None):
+            rows.append(_row("만기 구분이 없는 전환사채 등", _won(tot(sh["mez"][None])), "재무상태표에 유동·비유동 구분이 없음", sev(*sh["mez"][None])))
+        if sh["ca"] and sh["cl"] and sh["cl"]["v"]:
+            rows.append(_row("유동자산 ÷ 유동부채", _pct(sh["ca"]["v"] / sh["cl"]["v"], 0), f"유동자산 {_won(sh['ca']['v'])} · 유동부채 {_won(sh['cl']['v'])}", sev(sh["ca"], sh["cl"])))
+    b = "S" if (c["srep"] or {}).get("S") else "C"
+    st = ((c["srep"] or {}).get(b) or {}).get("rows") or {}
+    li, eq = st.get("liab"), st.get("equity")
+    if li and eq and li["vals"][0] is not None and eq["vals"][0] is not None and li.get("unit"):
+        a, e = li["vals"][0], eq["vals"][0]
+        rows.append(_row("부채총계 ÷ 자본총계", _pct(a / e, 0) if e > 0 else "자본총계가 0 이하", f"{base} {_BN[b]} · 부채총계 {_won(a)} · 자본총계 {_won(e)}", _line_ev(rep, li, eq)))
+    r = _year_row(c, "cfo", "영업활동현금흐름")
+    rows += [r] if r else []
+    miss += [] if r else ["사업보고서에서 영업활동현금흐름 줄을 찾지 못했습니다"]
+    cf = st.get("cfo")
+    if _interim(c) and cf and cf["vals"][0] is not None:
+        v = cf["vals"]
+        rows.append(_row("영업활동현금흐름 (올해 누적)", _won(v[0]) + (f" · 작년 같은 기간 {_won(v[1])}" if v[1] is not None else ""), f"{base}까지 {_BN[b]}", _line_ev(rep, cf)))
+    it = c["interest"] or {}
+    if it.get("cur") is not None:
+        s = (c["sann"] or {}).get("S") or {}
+        ys = [y["end"][:4] + "년" for y in s.get("years") or []][:2] or ["당기", "전기"]
+        op = _series(s, "op", 2)
+        rows.append(_row("이자비용 (별도)", " · ".join(f"{y} {_won(v)}" for y, v in zip(ys, (it["cur"], it["prev"]))), f"주석 {it['head']['no']}. {it['head']['title']}" + (f" · 같은 해 영업이익 {op}" if op else ""),
+                         _ev(c["ann"]["rcept_no"], _rtitle(c["ann"], it["sec"]), *O._int_marks(it))))
+    else:
+        miss.append("이자비용: " + (it.get("why") or "읽지 못했습니다"))
+    g = going(c)
+    rows += [g] if g else []
+    miss += [] if g else ["정기보고서의 주석을 찾지 못해 계속기업 불확실성이 적혀 있는지 확인하지 못했습니다"]
+    pay = dart.num((c["raw"] or {}).get("fdpp_dtrp"))
+    rows.append(_row("이번 발행 가운데 채무상환", _won(pay) if pay else "적힌 금액 없음", "발행결정의 자금조달 목적", _dev(c, _mark("채무상환자금", c["raw"]["fdpp_dtrp"]) if pay else None)))
+    return _out(rows, miss)
+
+
+def _dev(c, *marks):
+    """발행결정 원문의 근거."""
+    return _ev(c["deal"]["rc"], c["deal"]["title"], *marks)
+
+
+def item2(c):
+    """상장 유지 — ④의 숫자와 기준만 옮긴다 (판정 글은 옮기지 않음). ④는 코스닥 기준이라 유가증권시장 회사는 원문 숫자만."""
+    rows, miss, got = [], [], c["listing"]
+    if c["market"] == "K" and (got or {}).get("rows"):
+        for r in got["rows"]:
+            v = str(r["value"]) if r["value"] not in (None, "") else "읽지 못함"
+            rows.append(_row(r["name"], v + (f" (기준 {r['limit']})" if r.get("limit") else ""), "", next((e for e in r.get("evs") or [] if e), None)))
+    else:
+        miss.append("유가증권시장 회사라 ④(코스닥 요건)로 기준까지 남은 여유를 계산하지 않았습니다 — 아래는 보고서의 숫자만입니다" if c["market"] == "Y" else "④ 상장 유지 점검을 읽지 못했습니다" + (f" — {got['why']}" if (got or {}).get("why") else "" if c["market"] else " — 사업보고서에 어느 시장인지 적혀 있지 않습니다"))
+        b = "C" if (c["srep"] or {}).get("C") else "S"
+        st = (c["srep"] or {}).get(b) or {}
+        cap = next((r for r in (st.get("full") or {}).get("BS") or [] if re.fullmatch(r"(?:납입)?자본금", _sq(O._NUMBERING.sub("", r["label"])))), None)
+        eq = (st.get("rows") or {}).get("equity")
+        if cap and eq and cap["vals"][0] and eq["vals"][0] is not None and cap.get("unit"):
+            a, e = cap["vals"][0], eq["vals"][0]
+            rows.append(_row("자본금과 자본총계", f"자본금 {_won(a)} · 자본총계 {_won(e)}", f"{c['rep']['period']} {_BN[b]} · " + (f"자본금의 {_pct((a - e) / a, 0)}가 잠식됨" if e < a else "자본총계가 자본금보다 많음"), _line_ev(c["rep"], cap, eq)))
+        r = _year_row(c, "rev", "매출")
+        rows += [r] if r else []
+    evs = listing.events(c["items"], c["issue"], limit=14)
+    for e in evs[:12]:
+        rows.append(_row(f"공시 {e['date']}", e["title"], f"같은 제목 {e['n']}건" if e["n"] > 1 else "", _ev(e["rc"], f"{e['title']} ({e['date']})")))
+    if len(evs) > 12:
+        miss.append("이런 공시가 더 있습니다 — 최근 12개 제목만 적었습니다")
+    return _out(rows, miss)
+
+
+def _parts_of(seg):
+    """부문별 매출 → (종류, [(이름, 비중 %, 글자)] 큰 순, 주석 제목). 부문 → 품목 → 지역 순으로 먼저 있는 것."""
+    for k in ("seg", "item", "geo"):
+        g = ((seg or {}).get("kinds") or {}).get(k)
+        if g and g.get(0) and g[0]["parts"]:
+            ps = g[0]["parts"]
+            total = sum(p[1] for p in ps)
+            return k, sorted(((n, v / total * 100, t) for n, v, t in ps), key=lambda p: -p[1]), g[0]["hd"]
+    return None, [], None
+
+
+def item3(c):
+    """사업 전망 — 매출과 이익이 움직인 방향. 앞으로의 전망은 사업보고서 '사업의 내용'을 읽고 직접 적는다."""
+    rows, miss = [], []
+    for key, name in (("rev", "매출"), ("op", "영업이익")):
+        r = _year_row(c, key, name, "C")
+        rows += [r] if r else []
+        miss += [] if r else [f"사업보고서에서 {name} 줄을 찾지 못했습니다"]
+        if not _interim(c):
+            continue
+        b = next((b for b in ("C", "S") if (c["quarter"] or {}).get(b, {}).get(key)), None)
+        if b:
+            now, old, t0, t1 = c["quarter"][b][key]
+            rows.append(_row(f"{name} (올해 누적)", f"{_BN[b]} {_won(now)}" + (f" · 작년 같은 기간 {_won(old)}" if old is not None else ""), f"{c['rep']['period']}까지",
+                             _ev(c["rep"]["rcept_no"], _rtitle(c["rep"], "손익계산서"), _mark(None, t0, t1))))
+        else:
+            miss.append(f"{name}: 분기보고서 손익계산서에서 누적 칸을 가려 읽지 못했습니다")
+    kind, parts, hd = _parts_of(c["seg"])
+    if parts:
+        rows.append(_row(f"매출 구성 ({segment.KIND[kind]})", " · ".join(f"{n} {s:.0f}%" for n, s, _ in parts[:5]), f"사업보고서 주석 {hd['no']}. {hd['title']}", _parts_ev(c, parts[:5], hd)))
+    rows += [_said_row(s) for s in c.get("said") or [] if not _CONTROL.search(s["t"])][:6]
+    if c["ann"]:
+        rows.append(_row("사업의 내용", "원문을 열어 읽는 칸", "사업보고서 'II. 사업의 내용' — 시장 상황 · 수주 · 가동률은 자동으로 옮기지 않습니다", _ev(c["ann"]["rcept_no"], _rtitle(c["ann"]), _mark(None, "사업의 내용"))))
+    return _out(rows, miss)
+
+
+_CONTROL = re.compile(r"최대\s*주주|경영권|대표\s*이사|주식\s*(?:매매|양수도|양도)|지분\s*(?:매각|양도)|임원|주주\s*총회")
+
+
+def _said_row(s):
+    """제목만으로는 내용을 알 수 없는 '투자판단 관련 주요경영사항' — 본문 첫 줄의 제목을 옮긴다."""
+    d = s["d"]
+    return _row(f"주요경영사항 공시 {dart._iso(d['rcept_dt'])}", s["t"], "", _ev(d["rcept_no"], listing._title(d), _mark("제목", O._snip(s["t"]))))
+
+
+def _parts_ev(c, parts, hd):
+    return _ev(c["ann"]["rcept_no"], _rtitle(c["ann"]), *[_mark(None, t, sec=[f"{hd['no']}. {hd['title']}"]) for _, _, t in parts])
+
+
+def item4(c):
+    """회계의 질 — 감사의견 · 감사인 · 내부회계 · 다시 낸 보고서."""
+    rows, miss, x, rc = [], [], c["ax"], c["ann"] and c["ann"]["rcept_no"]
+    for y in O.audit_opinions(x) if x else []:
+        s, k = y["sep"], y["con"]
+        if not (s or k):
+            continue
+        rest = [f"{n}: {O._pair(s, k, f, 160)}" for f, n in (("rsn", "의견 변형 사유"), ("uct", "계속기업 불확실성"), ("emp", "강조사항"), ("kam", "핵심감사사항")) if O._pair(s, k, f) != "-"]
+        sec = y.get("sec", O._AUD_SEC) + [y["year"]]
+        rows.append(_row(f"{y['year']} 감사의견", f"{O._pair(s, k, 'aur', 30)} · {O._pair(s, k, 'op', 60)}", " / ".join(rest),
+                         _ev(rc, _rtitle(c["ann"]), *[_mark(None, O._snip((s or k)[f]), sec=sec) for f in ("aur", "op", "emp") if not O._none((s or k)[f])])))
+    if not rows:
+        miss.append("사업보고서에서 감사의견 표를 읽지 못했습니다")
+    cur = next((y for y in (O.audit_opinions(c["rx"]) if c["rx"] and _interim(c) else []) if y["n"] == 1 and (y["sep"] or y["con"])), None)
+    who = (cur["sep"] or cur["con"])["aur"] if cur else ""
+    if not O._none(who):
+        rows.append(_row("올해 감사인", who, f"{_rtitle(c['rep'])}에 적힌 {cur['year']}", _ev(c["rep"]["rcept_no"], _rtitle(c["rep"]), _mark(None, who, sec=cur.get("sec", O._AUD_SEC) + [cur["year"]]))))
+    for q, rep in ((c["rx"], c["rep"]), (x, c["ann"])):
+        ch = O.auditor_change(q) if q else None
+        if ch and ch["text"].strip():
+            rows.append(_row("감사인 변경에 적힌 글", O._clip(ch["text"], 400), _rtitle(rep), _ev(rep["rcept_no"], _rtitle(rep), _mark(None, O._snip(ch["text"]), sec=[ch["head"]]))))
+            break
+    ic = O.icfr_tables(x) if x else []
+    for r in ic:
+        weak = next((r[f] for f in ("frg", "mfrg") if not O._none(r[f])), "")
+        rows.append(_row(f"내부회계관리제도 {r['year']}{' 연결' if r['side'] == '연결' else ''}", f"{r['tp'] or '-'} · {O._clip(r['op'], 60) or '-'}", "경영진 평가: " + (O._clip(r["mgmt"], 60) or "-") + (f" · 취약점: {O._clip(weak, 160)}" if weak else ""),
+                         _ev(rc, _rtitle(c["ann"]), *[_mark(None, O._snip(r[f]), sec=r.get("sec", ["유형(감사/검토)"]) + [r["year"]]) for f in ("aud", "tp", "op") if not O._none(r[f])])))
+    said = O.icfr_say(x) if x and not ic else None
+    if said:
+        rows.append(_row("내부회계관리제도", O._clip(said[1], 300), "표가 없고 글로만 적혀 있음", _ev(rc, _rtitle(c["ann"]), _mark(None, O._snip(said[1], 40)))))
+    elif not ic:
+        miss.append("내부회계관리제도 표나 글을 찾지 못했습니다")
+    fixes, nfix, ext = O.refilings(c["items"], c["issue"])
+    for e in (fixes + nfix + ext)[:8]:
+        rows.append(_row(f"다시 내거나 늦춘 보고서 {dart._iso(e['d']['rcept_dt'])}", e["nm"], "", _ev(e["d"]["rcept_no"], listing._title(e["d"]))))
+    return _out(rows, miss)
+
+
+_OFFBOOK = re.compile(r"소송|가압류|가처분|채무\s*보증|담보\s*제공|금전\s*대여|채무\s*인수|횡령|배임|특수관계인|파산|회생|지급정지|당좌거래정지|부도")
+
+
+def _nm(d):
+    return re.sub(r"\s+", " ", d.get("report_nm") or "").strip()
+
+
+def _filings(c, pat, years=3, skip=None):
+    """제목이 맞는 공시 (정정 공시는 빼고, 최신순)."""
+    since = listing._add_year(c["issue"], -years).replace("-", "")
+    return sorted((d for d in c["items"] if d["rcept_dt"] >= since and pat.search(_nm(d)) and not _nm(d).startswith("[") and not (skip and skip.search(_nm(d)))), key=lambda d: d["rcept_no"], reverse=True)
+
+
+def _filing_row(d, label):
+    return _row(f"{label} {dart._iso(d['rcept_dt'])}", _nm(d), "", _ev(d["rcept_no"], listing._title(d)))
+
+
+def item5(c):
+    """우발채무 · 특수관계자 — 주석 글과 공시 제목."""
+    rows, miss = [], []
+    for rep, x in ((c["rep"], c["rx"]), (c["ann"], c["ax"])):
+        got = O.note_topics(x, True) if x else None
+        if not got:
+            continue
+        for name, hd, body in got:
+            if not hd:
+                miss += [] if name == "담보·보증" else [f"{_rtitle(rep)} 별도 주석에서 '{name}' 제목을 찾지 못했습니다"]
+                continue
+            full = (hd.get("full") or "").strip()
+            rows.append(_row(f"주석: {name}", O._clip(full, 1200) if len(full) > len(body) else body, f"{_rtitle(rep)} 주석 {hd['no']}. {hd['title']}" + (f" (앞 1,200자 · 전체 {len(full):,}자)" if len(full) > 1200 else ""),
+                             _ev(rep["rcept_no"], _rtitle(rep), hd.get("mark"))))
+        break
+    else:
+        miss.append("정기보고서에서 별도 재무제표 주석의 제목을 찾지 못했습니다 — 우발부채·특수관계자 주석을 직접 확인하세요")
+    for d in _filings(c, _OFFBOOK, skip=re.compile(r"주식\s*담보|주식\s*등의\s*대량"))[:12]:
+        rows.append(_filing_row(d, "공시"))
+    return _out(rows, miss)
+
+
+def item6(c):
+    """대주주 · 경영진 — 누구이고 언제 바뀌었나."""
+    rows, miss = [], []
+    both = [(x, rep) for x, rep in ((c["rx"], c["rep"]), (c["ax"], c["ann"])) if x]
+    h, rep = next(((O.holders(x), rep) for x, rep in both if O.holders(x)["owner"]), (None, None))
+    if h:
+        rev = lambda *m: _ev(rep["rcept_no"], _rtitle(rep), *m)
+        tot, b = (h["total"] or {}).get("rate"), h["corp"]
+        rows.append(_row("최대주주", f"{h['owner']['name']} · {h['owner']['rate'] or '-'}%", (f"특수관계인까지 {tot}% · " if tot else "") + f"{h['base'] or rep['period']} 기준",
+                         rev(_mark(None, h["owner"]["name"], h["owner"]["rate"], sec=["최대주주 및 특수관계인의 주식소유 현황"]))))
+        if b:
+            rows.append(_row("최대주주인 법인", b["name"] + (f" · 대표 {b['ceo']}" if b["ceo"] else "") + (f" · 가장 많이 가진 쪽 {b['top']} {b['top_rt']}%" if b["top"] else ""), "", rev(_mark(None, b["name"], b["ceo"], b["top"]))))
+        for p in h["five"][:5]:
+            rows.append(_row(f"5% 넘는 주주 {p['name']}", f"{p['rate'] or '-'}%", "", rev(_mark(None, p["name"], p["rate"], sec=["5% 이상 주주"]))))
+    else:
+        miss.append("정기보고서에서 최대주주 표를 읽지 못했습니다")
+    tab, rep = next(((O.owner_table(x)[1], rep) for x, rep in both if O.owner_table(x)[1]), ([], None))
+    for r in tab[:6]:
+        rows.append(_row(f"최대주주 변동 {r['date'] or r['date_txt']}", f"{r['name']} · {r['rate'] or '-'}%", r["why"], _ev(rep["rcept_no"], _rtitle(rep), _mark(None, r["date_txt"], r["name"]))))
+    tab, rep = next(((O.exec_changes(x), rep) for x, rep in both if O.exec_changes(x)), ([], None))
+    for r in tab[:6]:
+        say = " / ".join(f"{n}: {O._entries_text(r[k])}" for k, n in (("new", "새로 선임"), ("again", "재선임"), ("gone", "물러남")) if r[k])
+        rows.append(_row(f"임원 변동 {r['date'] or r['date_txt']}", say or "-", r["gm"], _ev(rep["rcept_no"], _rtitle(rep), _mark(None, r["date_txt"], O._snip(r["new"] or r["gone"] or r["again"])))))
+    g = O.gov_events(c["items"], c["issue"])
+    for k, name in (("owner", "최대주주변경 공시"), ("ceo", "대표이사변경 공시"), ("pre", "주인이 바뀔 수 있는 계약"), ("name", "상호변경 공시")):
+        rows += [_filing_row(d, name) for d in g[k][:5]]
+    rows += [_said_row(s) for s in c.get("said") or [] if _CONTROL.search(s["t"])][:6]
+    rows += [_filing_row(d, "주식담보 공시") for d in _filings(c, re.compile(r"주식\s*담보"))[:4] if d not in g["pre"]]
+    return _out(rows, miss)
+
+
+def _gname(g):
+    return f"{g['type']} {g['seq']}" if funds._has(g["seq"]) else g["type"]
+
+
+def _spent(g):
+    """사용내역 표의 조달 한 건 → '계획 … → 실제 …' (회사가 적은 글과 금액 그대로)."""
+    return " / ".join(f"계획 {funds._text(r['plan_use'], 60) or '-'} {_won(r['plan'])} → 실제 {funds._text(r['use'], 60) or '-'} {_won(r['used'])}" for r in g["rows"])
+
+
+def item7(c):
+    """자금 용도 — 이번에 적은 목적과 지난번에 쓴 곳."""
+    rows, miss, raw = [], [], c["raw"]
+    face = dart.num(raw.get("bd_fta"))
+    goal = [(n, v) for n, v in ((n, dart.num(raw.get("fdpp_" + k))) for k, n in funds.PURPOSE) if v]
+    if goal:
+        got = sum(v for _, v in goal)
+        rows.append(_row("이번 자금의 목적", " · ".join(f"{n} {_won(v)}" for n, v in goal), "발행결정의 '자금조달의 목적'", _dev(c, *[_mark(n[:4], f"{v:,.0f}") for n, v in goal])))
+        if face and abs(got - face) > face * 0.005:
+            miss.append(f"목적별 금액의 합({_won(got)})이 발행액({_won(face)})과 다릅니다 — 원문에 적힌 그대로이니 확인하세요")
+    else:
+        miss.append("발행결정에서 목적별 금액을 읽지 못했습니다")
+    plan = use_plan(c["dx"])
+    for n, t, v in plan:
+        rows.append(_row(f"{n} 계획", (t or "설명 없음") + f" · {_won(v)}", "발행결정의 세부 사용 계획", _dev(c, _mark(None, O._snip(t)) if t else None)))
+    if not plan:
+        miss.append("발행결정에 세부 사용 계획 표가 없거나 읽지 못했습니다")
+    u = c["uses"] or {}
+    if not u.get("found"):
+        miss.append("정기보고서에서 '자금의 사용내역' 표를 찾지 못했습니다 — 지난 조달을 어디에 썼는지는 확인하지 못했습니다")
+    for g in funds.table_groups(u.get("rows") or []):
+        why = " / ".join(dict.fromkeys(t for t in (funds._why(r["why_use"], funds._foot_for(u, g["where"]), 160) for r in g["rows"]) if t))
+        rows.append(_row(f"지난 조달 {_gname(g)} ({g['pay'] or g['rows'][0]['pay_raw']})", _spent(g), " · ".join(t for t in (f"회사가 적은 사유: {why}" if why else "", f"{u['base']} 기준" if u.get("base") else "") if t), funds._row_ev(c.get("urep") or c["rep"], g["rows"][0])))
+    return _out(rows, miss)
+
+
+def _term_ev(c, *keys):
+    """발행조건 칸들의 근거 — 원문에 적힌 글자로 (parse_cb가 남긴 자리)."""
+    return _dev(c, *[_mark(e["label"], e["text"]) for k in keys for e in (c["f"].get(k) or {}).get("evidence") or []])
+
+
+def _later(issue, day):
+    n = dart.months_between(issue, day)
+    return f"발행 {n:.0f}개월 뒤" if abs(n - round(n)) < 0.1 else f"발행 {n:.1f}개월 뒤"
+
+
+def item8(c):
+    """발행 조건 — 원문에서 읽은 값. 기본값으로 채운 칸은 '확인 안 됨'으로 알린다."""
+    rows, f, issue = [], c["f"], c["issue"]
+    val = lambda k: (f.get(k) or {}).get("value")
+    memo = lambda k: (f.get(k) or {}).get("note") or ""
+    say = lambda k: " (원문에서 확인 안 됨)" if (f.get(k) or {}).get("conf") == "low" else ""
+    none, K = "찾지 못함 — 원문 확인", val("최초전환가격")
+    rows.append(_row("발행액과 만기", f"{_won(val('발행총액'))} · {val('만기일') or '-'}", _later(issue, val("만기일")) if val("만기일") else "", _term_ev(c, "발행총액", "만기일")))
+    if val("Put초일"):
+        rows.append(_row("Put (조기상환청구)", f"{val('Put초일')}부터 · {_later(issue, val('Put초일'))}", f"돌려받는 이율 {_pct(val('YTP') or 0, 2)} {val('YTP복리') or ''}{say('YTP')}", _term_ev(c, "Put초일", "YTP")))
+    else:
+        rows.append(_row("Put (조기상환청구)", none, memo("Put초일") or "발행결정에서 조기상환청구 조항을 찾지 못했습니다", _dev(c)))
+    if val("Call초일"):
+        rows.append(_row("Call (매도청구)", f"{val('Call초일')} ~ {val('Call말일') or '-'} · 발행액의 {_pct(val('Call한도') or 0, 2)}{say('Call한도')}", f"이율 {_pct(val('YTC') or 0, 2)}{say('YTC')}", _term_ev(c, "Call초일", "Call한도", "YTC")))
+    else:
+        rows.append(_row("Call (매도청구)", none, memo("Call초일") or "발행결정에서 매도청구 조항을 찾지 못했습니다", _dev(c)))
+    if val("상하향조정") in ("하", "상하"):
+        low = val("Refix최소")
+        rows.append(_row("리픽싱 한도", f"최초 전환가의 {_pct(low / K)} ({_num(low)}원 ÷ {_num(K)}원)" if low and K else none, "주가가 오르면 다시 올리는 조항이 있음" if val("상하향조정") == "상하" else "", _term_ev(c, "Refix최소", "상하향조정")))
+    else:
+        rows.append(_row("리픽싱 한도", "주가 하락에 따른 조정 없음" if (f.get("상하향조정") or {}).get("no_market_refix") else none, memo("상하향조정"), _term_ev(c, "상하향조정")))
+    rows.append(_row("이자율", f"표면 {_pct(val('표면이자율') or 0, 2)} · 만기 {_pct(val('만기이자율') or 0, 2)}", "", _term_ev(c, "표면이자율", "만기이자율")))
+    if val("전환초일"):
+        rows.append(_row("전환할 수 있는 기간", f"{val('전환초일')} ~ {val('전환말일') or '-'}", _later(issue, val("전환초일")) + "부터", _term_ev(c, "전환초일", "전환말일")))
+    S, day = _close(c)
+    if K and S:
+        rows.append(_row("전환가와 발행일 종가", f"{_num(K)}원 · {_num(S)}원", f"전환가가 종가보다 {_pct(abs(K / S - 1))} {'높음' if K > S else '낮음'} · 종가는 {day} 네이버", _term_ev(c, "최초전환가격")))
+    if val("전환주식수"):
+        rows.append(_row("전환 주식", _shares(val("전환주식수")) + (f" · 주식총수의 {_pct(val('주식총수대비'), 2)}" if val("주식총수대비") else ""), "", _term_ev(c, "전환주식수", "주식총수대비")))
+    miss = holes(f)
+    return _out(rows, [f"원문에서 확인되지 않아 기본값이거나 빈 조건: {' · '.join(miss)}"] if miss else [])
+
+
+def item9(c):
+    """담보 · 보증 — 이 사채에 붙은 것과 회사 자산에 이미 잡힌 것."""
+    rows, miss, raw = [], [], c["raw"]
+    cell = lambda code: next((d[code] for d in _coded_rows(c["dx"], code)), None)
+    none = lambda t: "적힌 것 없음" if O._none(t) else t
+    rows.append(_row("사채의 종류", raw.get("bd_knd") or "읽지 못함", "", _dev(c, _mark("사채의 종류", raw.get("bd_knd")))))
+    rows.append(_row("보증기관", none(cell("WTY_ORG") or raw.get("grint")), "발행결정의 '보증기관' 칸", _dev(c, _mark(None, "보증기관"))))
+    rows.append(_row("담보 제공", none(cell("MOR_OFR")), "발행결정의 '담보제공에 관한 사항' 칸", _dev(c, _mark(None, "담보제공"))))
+    for rep, x in ((c["rep"], c["rx"]), (c["ann"], c["ax"])):
+        got = O.pledge_notes(x, True) if x else None
+        if got is None:
+            continue
+        for hd, n, text in got[:5]:
+            rows.append(_row(f"회사 자산의 담보·보증: {hd['title']}", text, f"{_rtitle(rep)} 주석 {hd['no']} · 이 낱말이 {n}곳", _ev(rep["rcept_no"], _rtitle(rep), hd.get("mark"))))
+        miss += [] if got else [f"{_rtitle(rep)} 별도 주석에서 담보·지급보증 글을 찾지 못했습니다 (없다는 뜻은 아닙니다)"]
+        break
+    else:
+        miss.append("정기보고서에서 별도 재무제표 주석을 찾지 못해 회사 자산에 잡힌 담보를 확인하지 못했습니다")
+    return _out(rows, miss)
+
+
+def item10(c):
+    """같이 들어오는 투자자 — 발행 대상자 표."""
+    rows, miss, got, pool = [], [], investors(c["dx"]), fund_names(c["dx"])
+    face, blind, trust = dart.num(c["raw"].get("bd_fta")), [], []
+    if not got:
+        return _out([], ["발행결정에서 투자자 표를 읽지 못했습니다 (투자자가 없다는 뜻이 아닙니다)"])
+    for r in got:
+        who = f"{r['name']} {r['etc']}"
+        ns = [int(n) for t in re.findall(r"본\s*건\s*(?:펀드|집합투자기구|투자신탁)\s*(?:제\s*)?([\d\s,·및]+)", who) for n in re.findall(r"\d+", t)] if "신탁업자" in who else []
+        fund = [pool[n] for n in ns if n in pool]
+        trust += [r["name"]] if len(fund) < len(ns) and "집합투자업자" not in who else []
+        note = [f"펀드: {' · '.join(fund)}" if fund else "", f"회사 또는 최대주주와의 관계: {r['rel']}" if r["rel"] else "관계 칸이 비어 있음", f"선정 경위: {r['why']}" if r["why"] else "", f"최근 6개월 거래: {r['hist']}" if r["hist"] else ""]
+        v = f"{r['raw'] or '금액 없음'} (단위 확인 필요)" if r["amount"] is None else _won(r["amount"]) + (f" ({_pct(r['amount'] / face, 0)})" if face else "")
+        rows.append(_row(r["name"], v, " · ".join(t for t in note if t), _dev(c, _mark(None, O._snip(r["name"]), r["raw"], sec=["발행 대상자명"]))))
+    back = backers(c["dx"])
+    for b in back:
+        rows.append(_row(f"{b['name']}의 뒤에 있는 쪽", " · ".join(f"{role} {who}" + (f" {rate}%" if rate else "") for role, who, rate in b["people"]) or "적힌 이름 없음",
+                         f"출자자 {b['count']}명" if b["count"] else "", _dev(c, _mark(None, O._snip(b["name"]), *[O._snip(p[1]) for p in b["people"][:3]], sec=["출자자수"]))))
+    known = {_sq(b["name"]) for b in back}
+    for r in got:
+        if re.search(r"조합|펀드|fund|파트너스", r["name"], re.I) and "신탁업자" not in r["name"] and _sq(r["name"]) not in known:
+            blind.append(r["name"])
+    if blind:
+        miss.append(f"{' · '.join(blind)}의 대표조합원과 최대출자자가 이 공시에 적혀 있지 않습니다 — 누구의 돈인지 확인하지 못했습니다")
+    if trust:
+        miss.append(f"신탁업자 이름으로 들어온 투자자 {len(trust)}곳이 어느 펀드인지 이 공시에서 찾지 못했습니다")
+    total = sum(r["amount"] or 0 for r in got)
+    if face and abs(total - face) > face * 0.005:
+        miss.append(f"투자자별 금액의 합({_won(total)})이 발행액({_won(face)})과 다릅니다")
+    return _out(rows, miss)
+
+
+SRC = "네이버 종가·거래량 (뒤에 병합·분할이 있었으면 그때 단위로 되돌린 값)"
+
+
+def _close(c):
+    """발행일(쉬는 날이면 바로 앞 거래일)의 종가."""
+    xs = [p for p in c["px"] or [] if p[0] <= c["issue"]]
+    return (max(xs)[1], max(xs)[0]) if xs else (None, None)
+
+
+def item11(c):
+    """시장에서 팔기 — 발행일까지의 거래대금과 전환 주식 수."""
+    rows, miss = [], []
+    xs = sorted(p for p in c["px"] or [] if p[0] <= c["issue"])
+    if not xs:
+        return _out([], ["발행일까지의 주가·거래량을 받지 못했습니다"])
+    for n in (20, 60, 120):
+        part = xs[-n:]
+        if len(part) == n:
+            idle = sum(not p[2] for p in part)
+            rows.append(_row(f"하루 평균 거래대금 ({n}거래일)", _won(sum(p[1] * p[2] for p in part) / n), f"{part[0][0]} ~ {part[-1][0]} · 종가 × 거래량" + (f" · 거래가 없던 날 {idle}일" if idle else "")))
+    q, part = (c["f"].get("전환주식수") or {}).get("value"), xs[-60:]
+    avg = sum(p[2] for p in part) / len(part)
+    if q and avg:
+        n = q / avg
+        rows.append(_row("전환 주식 ÷ 하루 평균 거래량", (f"{n:,.1f}" if n < 10 else f"{n:,.0f}") + "일치", f"최근 {len(part)}거래일 하루 평균 {_shares(avg)} — 하루 거래를 모두 이 물량이 차지한다고 본 날수라 실제로는 더 걸립니다", _term_ev(c, "전환주식수")))
+    else:
+        miss.append("전환 주식 수나 거래량을 읽지 못했습니다")
+    o, (S, day) = overhang(c["dx"]), _close(c)
+    if o and o["issued"]:
+        rows.append(_row("시가총액", _won(S * o["issued"]), f"{day} 종가 {_num(S)}원 × 발행결정에 적힌 발행주식총수 {o['issued']:,.0f}주", _dev(c, _mark(None, f"{o['issued']:,.0f}"))))
+    return _out(rows, miss)
+
+
+def item12(c):
+    """기존 메자닌 물량 — 발행결정의 미상환 표와 정기보고서의 미상환 표."""
+    rows, miss, o = [], [], overhang(c["dx"])
+    if o:
+        for r in o["rows"]:
+            rows.append(_row(r["name"], _won(r["bal"]) + (f" · 전환가 {_num(r['price'])}원" if r["price"] else "") + (f" · {_shares(r['shares'])}" if r["shares"] else ""), r["term"],
+                             _dev(c, _mark(None, O._snip(r["name"]), f"{r['bal']:,.0f}" if r["bal"] else None))))
+        if not o["rows"]:
+            rows.append(_row("먼저 나간 전환사채 등", "발행결정 표에 적힌 것 없음"))
+        if o["shares"]:
+            rows.append(_row("이번 것까지 전환될 수 있는 주식", _shares(o["shares"]) + (f" · 발행주식총수의 {_num(o['rate'])}%" if o["rate"] else ""), f"발행주식총수 {o['issued']:,.0f}주" if o["issued"] else "", _dev(c, _mark(None, f"{o['shares']:,.0f}"))))
+    else:
+        miss.append("발행결정에 미상환 사채권 표가 없습니다 (예전 서식이거나 읽지 못함)")
+    left = [r for r in c["out"] or [] if r["balance"]]
+    for r in left:
+        rows.append(_row(f"정기보고서의 미상환 {repay._name(r['kind'], r['seq'])}", _won(r["balance"]) + (f" · 전환가 {_num(r['price'])}원" if r["price"] else ""), f"{c['rep']['period']} 기준 · 만기 {r['maturity'] or '-'}",
+                         _ev(c["rep"]["rcept_no"], _rtitle(c["rep"], "미상환 사채 발행현황"), _mark(None, r["raw_balance"], sec=["미상환"]))))
+    if c["rep"] and not left:
+        miss.append(f"{_rtitle(c['rep'])}에서 미상환 전환사채 표를 읽지 못했거나 적힌 회차가 없습니다" if re.search(r"미상환(?:전환사채|신주인수권부사채|교환사채)", _sq(re.sub(r"<[^>]+>", "", c["rx"] or "")))
+                    else f"{_rtitle(c['rep'])}에 미상환 전환사채 표가 없습니다 (그때 남은 회차가 없으면 표를 싣지 않습니다)")
+    return _out(rows, miss)
+
+
+def price_it(out, f, rate, fixed):
+    """조건의 값을 계산해 out에 넣는다. 읽지 못한 조건이 있으면 계산하지 않고 칸을 알린다."""
+    gaps = holes(f, fixed)
+    miss = [f"원문에서 읽지 못한 조건: {' · '.join(gaps)} — 원문을 보고 직접 넣으면 계산합니다"] if gaps else []
+    out.update(holes=gaps, fixed=dict(fixed or {}), worth=None)
+    if not gaps and out["S"] and out["rf"]:
+        out["worth"] = w = worth(f, out["S"], out["sigma"], out["rf"], rate, fixed)
+        miss += [f"본전 할인율이 나오지 않습니다: {w['why']}"] if w["even"] is None else []
+    out["miss"] = out["keep"] + miss
+
+
+def own_loans(x):
+    """회사 자신의 차입금 이자율 — 별도 주석에서 읽고, 없으면 연결 주석(자회사 차입금이 섞임), 그래도 없으면 원문 전체 → {…, scope: 읽은 곳}."""
+    for sep, name in ((True, "별도 주석"), (False, "연결 주석")):
+        s = O.note_section(x, sep)
+        got = notes.loan_rates(x, s[0], s[1]) if s else None
+        if got and got["n"]:
+            return {**got, "scope": name}
+    return {**notes.loan_rates(x), "scope": "보고서 본문"}
+
+
+def value_fact(c):
+    """조건의 값 — 채권 · 전환권 · Put · Call로 나눠 발행액과 견준다."""
+    (S, day), f, loan, keep = _close(c), c["f"], c["loan"] or {}, []
+    out = {"S": S, "S_date": day, "src": SRC, "sigma": None, "n_vol": None, "rf": c["rf"], "rf_src": "한국은행 일별 시장금리 (통안증권 91일 · 국고채 1~30년)", "rf_T": None, "loan": None, "rows": [], "keep": keep}
+    K = (f.get("최초전환가격") or {}).get("value")
+    if not S:
+        keep.append("발행일 주가가 없어 계산하지 않았습니다")
+    else:
+        if K and not 0.4 <= S / K <= 2.5:
+            keep.append(f"종가({_num(S)}원)가 전환가({_num(K)}원)와 크게 다릅니다 — 주식 수가 바뀌어 단위가 어긋났을 수 있으니 원문을 확인하세요")
+        vol = market.vol_temp([(p[0], p[1]) for p in sorted((p for p in c["px"] if p[0] <= c["issue"]), reverse=True)], c["issue"])
+        out.update(sigma=vol["vol"], n_vol=vol["n_returns"])
+    if loan.get("n"):
+        rep = c.get("lrep") or c["rep"]
+        its = sorted(({k: v for k, v in i.items() if k != "pos"} for i in loan["items"]), key=lambda i: -i["rate"])
+        out["loan"] = {"rate": loan["max"], "min": loan["min"], "n": loan["n"], "top": its[0], "items": its[:12], "rep": _rtitle(rep), "scope": loan.get("scope", ""),
+                       "ev": _ev(rep["rcept_no"], _rtitle(rep), *[_mark(None, i["text"], sec=[i["lender"]] if i["lender"] else None) for i in its[:8]])}
+        if loan.get("floating"):
+            keep.append("변동금리로만 적혀 숫자로 읽지 않은 차입금: " + " · ".join(loan["floating"][:4]))
+    else:
+        keep.append("정기보고서 주석에서 차입이자율을 읽지 못해 나란히 놓지 못했습니다")
+    end = (f.get("만기일") or {}).get("value")
+    if not c["rf"]:
+        keep.append("한국은행 금리를 받지 못해 계산하지 않았습니다")
+    elif end:
+        T = engine.yf(dt.date.fromisoformat(c["issue"]), dt.date.fromisoformat(end))
+        out["rf_T"] = {"T": T, "rate": screen._par(engine.RF_TENORS, c["rf"], T)}
+    price_it(out, f, loan.get("max"), {})
+    return out
+
+
+def market_fact(c):
+    """시장 환경 — 발행일에 알 수 있던 숫자만. 사업 이름과 매출 비중은 사업보고서에서, 업종지수 코드는 직접 고른다."""
+    kind, parts, hd = _parts_of(c["seg"])
+    miss, rows, m = [], [], c["mkt"] or []
+    if not parts:
+        miss.append("사업별 매출을 읽지 못했습니다: " + ((c["seg"] or {}).get("why") or "사업보고서 주석에서 매출과 합이 맞는 표를 찾지 못함"))
+    if not m:
+        miss.append("시장 지수와 금리를 받지 못했습니다")
+    for r in m:
+        if r.get("why"):
+            miss.append(f"{r['name']}: {r['why']}")
+            continue
+        p = r["unit"] == "%"
+        rows.append(_row(r["name"], f"{_num(r['old'])} → {_num(r['now'])}" + (f"% ({r['now'] - r['old']:+.2f}%p)" if p else f" ({r['chg']:+.1f}%)"), f"{r['d_old']} → {r['d_now']} · {r['src']}"))
+    return {"rows": rows, "biz": [{"name": n, "share": s} for n, s, _ in parts[:3]], "kind": kind and segment.KIND[kind], "note": f"사업보고서 주석 {hd['no']}. {hd['title']}" if hd else "",
+            "ev": _parts_ev(c, parts[:3], hd) if hd else None, "index": {r["key"]: r.get("chg") for r in m if r.get("key")}, "miss": miss}
+
+
+_OUTLOOK, _FACILITY = re.compile(r"영업실적\s*등에\s*대한\s*전망"), re.compile(r"신규\s*시설\s*투자")
+
+
+_PAID = (("CB", r"전환사채"), ("BW", r"신주인수권부\s*사채"), ("EB", r"교환사채"), ("RI", r"유상\s*증자"))
+
+
+def paid_report(p):
+    """'증권 발행결과' 공시의 글 → {kind, tm, amount, pay} (실제로 들어온 금액과 날). 양식이 다르면 None."""
+    m = re.search(r"1\.\s*증권의\s*종류\s*(.+?)\s*2\.\s*발행\s*방법\s*(.+?)\s*3\.\s*발행\s*내역.*?실제\s*발행\s*금액\s*\(원\)\s*([\d,]+)\s*납입일\s*" + dart.DATE, p or "", re.S)
+    kind = m and next((k for k, w in _PAID if re.search(w, m.group(1) + " " + m.group(2))), None)
+    if not kind:
+        return None
+    tm = re.search(r"제\s*(\d+)\s*회", m.group(1)) if kind != "RI" else None
+    return {"kind": kind, "tm": tm and tm.group(1), "amount": dart.num(m.group(3)), "pay": dart.kdate(m.group(4))}
+
+
+def _paid_for(c, kind, tm, amount, pay):
+    """그 조달의 발행결과 공시 — 사채는 회차로, 유상증자는 납입일(사흘 안)과 금액(0.5% 안)으로 잇는다."""
+    near = lambda a, b: a and b and abs((dt.date.fromisoformat(a) - dt.date.fromisoformat(b)).days) <= 3
+    for p in c.get("paid") or []:
+        if p["kind"] == kind and (str(p["tm"]) == str(tm) if kind != "RI" else near(p["pay"], pay) and amount and abs(p["amount"] - amount) <= amount * 0.005):
+            return p
+    return None
+
+
+def promise(c):
+    """회사가 한 약속 → [{id, kind, date, what, done, auto, why, ev}]. 자동 표시는 공시의 표와 날짜로 알 수 있는 것만 하고, 나머지는 비워 둔다."""
+    rows, miss, u = [], [], c["uses"] or {}
+    groups = funds.table_groups(u.get("rows") or [])
+    for g in groups:
+        st, left, diff = funds.table_state(g, u.get("base"), funds._foot_for(u, g["where"]))
+        vague = list(dict.fromkeys(t for t in (funds._vague(r) for r in g["rows"]) if t))
+        rows.append({"id": f"use|{g['where']}|{_gname(g)}|{g['pay']}", "kind": "자금 사용", "date": g["pay"], "what": f"{_gname(g)} {_won(g['plan'])}", "done": _spent(g), "auto": {"ok": "지킴", "diff": "어김"}.get(st),
+                     "why": " · ".join(diff + vague + ([f"남은 돈 {_won(left)}"] if left else [])), "ev": funds._row_ev(c.get("urep") or c["rep"], g["rows"][0])})
+    seen = [{"kind": g["kind"], "tm_no": g["seq_no"], "pay": g["pay"], "decided": g["pay"], "amount": g["plan"]} for g in groups]
+    for r in c["raises"]:
+        was, now = (r["pays"] or [None])[0], r["pay"]
+        auto, why = None, "납입됐는지 공시에서 확인하지 못함"
+        p = _paid_for(c, r["kind"], r["tm_no"], r["amount"], now)
+        if p:
+            days = (dt.date.fromisoformat(p["pay"]) - dt.date.fromisoformat(was)).days if was else 0
+            auto, why = "어김" if days > 0 else "지킴", f"{p['title']} ({p['date']}): {p['pay']}에 {_won(p['amount'])} 납입" + (f" · 처음 적은 날보다 {days:,}일 늦춤" if days > 0 else "")
+        elif r.get("dead"):
+            auto, why = "어김", "철회 · 부결"
+        elif was and now and now > was:
+            auto, why = "어김", f"납입일을 {len(r['pays']) - 1}번 바꿈 ({(dt.date.fromisoformat(now) - dt.date.fromisoformat(was)).days:,}일 늦춤)"
+        elif now and funds.match_group({"kind": r["kind"], "seq_no": r["tm_no"], "pay": now, "plan": r["amount"] or 0}, seen):
+            auto, why = "지킴", "정기보고서의 자금 사용내역에 같은 납입이 있음"
+        rows.append({"id": f"pay|{r['rc']}", "kind": "납입 일정", "date": r["first"], "what": f"{r['name']} {_won(r['amount'])} · 처음 납입일 {was or '-'}", "done": f"마지막에 적힌 납입일 {now or '-'}", "auto": auto, "why": why,
+                     "ev": _ev(r["rc"], f"{r['doc']} ({r['filed']})", _mark("납입일", r["pay_raw"]) if r.get("pay_raw") else None)})
+    d0, face = c["deal"].get("first") or {}, dart.num(c["raw"].get("bd_fta"))
+    if d0 and d0.get("rc") != c["deal"]["rc"]:
+        diff = [f"발행액 {_won(d0['amount'])} → {_won(face)}"] if d0.get("amount") and face and abs(d0["amount"] - face) > 1 else []
+        diff += [f"납입일 {d0['pay']} → {c['issue']}"] if d0.get("pay") and d0["pay"] != c["issue"] else []
+        p = _paid_for(c, c["kind"], c["tm"], face, c["issue"])
+        rows.append({"id": f"this|{c['deal']['rc']}", "kind": "이번 회차", "date": d0["date"], "what": f"처음 공시 {d0['date']}", "done": " · ".join(diff) or "발행액과 납입일은 그대로", "auto": None,
+                     "why": "이번 발행을 처음 공시한 뒤 바뀐 것" + (f" · {p['title']} ({p['date']}): {_won(p['amount'])} 납입" if p else ""), "ev": _dev(c)})
+    for pat, kind, say in ((_OUTLOOK, "실적 전망", "전망한 숫자를 뒤의 실적과 직접 견줘 표시하세요"), (_FACILITY, "시설투자", "투자를 마쳤는지 뒤의 공시로 직접 확인해 표시하세요")):
+        for d in _filings(c, pat)[:6]:
+            rows.append({"id": f"say|{d['rcept_no']}", "kind": kind, "date": dart._iso(d["rcept_dt"]), "what": _nm(d), "done": "", "auto": None, "why": say, "ev": _ev(d["rcept_no"], listing._title(d))})
+    if not u.get("found"):
+        miss.append("정기보고서에서 자금 사용내역 표를 찾지 못했습니다")
+    return {"rows": rows, "miss": miss}
+
+
+def collect_safe(name, fn, c):
+    """한 칸이 깨져도 나머지는 모은다 — 까닭을 적어 둔다. 발행일 뒤 공시를 읽으려 한 것만은 그대로 멈춘다."""
+    try:
+        return fn(c)
+    except dart.AfterAsOf:
+        raise
+    except Exception as ex:
+        return {"rows": [], "miss": [f"읽지 못함 ({type(ex).__name__}: {dart.scrub(str(ex))[:160]})"]}
+
+
+_FROM_REP = re.compile(r"정기보고서|사업보고서|주석|재무상태표|감사의견|내부회계|이자비용")
+
+
+def facts(c):
+    fns = {str(i): globals()[f"item{i}"] for i in range(1, 13)}
+    got = {k: collect_safe(k, fn, c) for k, fn in {**fns, "value": value_fact, "market": market_fact, "promise": promise}.items()}
+    if not c.get("rep") and not c.get("ann"):
+        for v in got.values():
+            v["miss"] = [m for m in v["miss"] if not _FROM_REP.search(m)]
+        got["1"]["miss"].insert(0, f"발행일({c['issue']}) 앞에 낸 정기보고서(사업·반기·분기)가 DART에 없습니다 — 재무 · 감사의견 · 주석 · 최대주주 · "
+                                   "자금 사용내역 · 사업별 매출처럼 보고서에서 읽는 칸은 비어 있습니다")
+    return got
+
+
+_CB = dart._DECIDE["CB"]
+_CODE = re.compile(r"[A-Za-z0-9^=.\-]{2,15}")
+_UA = {"User-Agent": "Mozilla/5.0"}
+
+
+def _pages(**k):
+    """주요사항보고서 목록 (모든 쪽)."""
+    rows, page = [], 1
+    while True:
+        j = dart._json("list.json", pblntf_ty="B", page_no=page, page_count=100, **k)
+        rows += j.get("list") or []
+        if page >= min(int(j.get("total_page") or 1), 60):
+            return rows
+        page += 1
+
+
+def run_of(vers, rc):
+    """그 공시가 든 발행 건 — 같은 회차의 판들을 접수 순서로 놓고, 제목에 [정정]이 없는 새 결정마다 끊는다."""
+    xs = sorted(vers, key=lambda v: v["rc"])
+    me = next((v for v in xs if v["rc"] == rc), None)
+    if not me:
+        raise ValueError("그 발행결정 공시를 회사의 공시 목록에서 찾지 못했습니다.")
+    runs = []
+    for v in xs:
+        if (v["kind"], v["tm"]) == (me["kind"], me["tm"]):
+            if not runs or not v["title"].lstrip().startswith("["):
+                runs.append([])
+            runs[-1].append(v)
+    return next(r for r in runs if me in r)
+
+
+def versions(rc):
+    """고른 발행결정과 같은 발행 건의 판들 → (회사 코드, 판들). 납입이 오래 미뤄지는 일이 있어 앞뒤 400일을 본다."""
+    if not re.fullmatch(r"\d{14}", str(rc or "")):
+        raise ValueError("접수번호 형식이 올바르지 않습니다.")
+    corp, day = dart.decision_raw(rc, "CB")["corp_code"], dt.date.fromisoformat(dart._iso(rc[:8]))
+    if not corp:
+        raise ValueError("발행결정 원문에서 회사를 읽지 못했습니다.")
+    a, b = day - dt.timedelta(days=400), min(dt.date.today(), day + dt.timedelta(days=400))
+    out = []
+    for d in _pages(corp_code=corp, bgn_de=a.strftime("%Y%m%d"), end_de=b.strftime("%Y%m%d")):
+        if _CB.search(d["report_nm"]) and dart.own(d["report_nm"]) and not dart.attach_only(d["report_nm"]):
+            raw = dart.decision_raw(d["rcept_no"], "CB")
+            out.append({"rc": d["rcept_no"], "date": dart._iso(d["rcept_dt"]), "title": _nm(d), "kind": "CB", "tm": re.sub(r"\D", "", raw.get("bd_tm") or ""), "pay": dart.kdate(raw.get("pymd")),
+                        "amount": dart.num(raw.get("bd_fta")), "raw": raw})
+    return corp, run_of(out, rc)
+
+
+def month(ym, skip=0, n=15):
+    """그 달에 처음 나온 전환사채 발행결정 — 접수 순서대로. 이름은 그때 공시에 적힌 이름이고, DART 목록의 지금 이름·시장 구분은 쓰지 않는다
+    (상장폐지된 회사가 목록에서 티가 나면 결과를 미리 아는 셈이다)."""
+    if not re.fullmatch(r"20\d\d-(?:0[1-9]|1[0-2])", str(ym or "")):
+        raise ValueError("달은 2023-01처럼 적어 주세요.")
+    a = dt.date.fromisoformat(ym + "-01")
+    b = min(market.edate(a, 1) - dt.timedelta(days=1), dt.date.today())
+    xs = sorted((d for d in _pages(bgn_de=a.strftime("%Y%m%d"), end_de=b.strftime("%Y%m%d"))
+                 if _CB.search(d["report_nm"]) and dart.own(d["report_nm"]) and not _nm(d).startswith("[") and d.get("corp_cls") != "N"), key=lambda d: d["rcept_no"])
+    rows = []
+    for d in xs[skip:skip + n]:
+        raw = dart.decision_raw(d["rcept_no"], "CB")
+        rows.append({"rc": d["rcept_no"], "date": dart._iso(d["rcept_dt"]), "name": raw.get("corp_name"), "tm": raw.get("bd_tm"), "amount": dart.num(raw.get("bd_fta")), "method": raw.get("bdis_mthn"),
+                     "pay": dart.kdate(raw.get("pymd"))})
+    return {"ym": ym, "n": len(xs), "skip": skip, "rows": rows}
+
+
+def deals(corp):
+    """회사 하나의 전환사채 발행결정 (최신순)."""
+    if not re.fullmatch(r"\d{8}", str(corp or "")):
+        raise ValueError("회사 코드 형식이 올바르지 않습니다.")
+    return {"rows": [{"rc": r["rcept_no"], "tm": r["bd_tm"], "decided": dart.kdate(r["bddd"]), "amount": dart.num(r["bd_fta"]), "pay": dart.kdate((r["raw"] or {}).get("pymd"))}
+                     for r in dart.cb_list(corp) if r["kind"] == "CB"]}
+
+
+def market_of(x, now):
+    """그때 상장된 시장 — 사업보고서의 '주권상장 여부' 칸에 시장 이름이 적혀 있으면 그것, 없으면 지금의 구분(상장 중일 때만). 모르면 None."""
+    for t in O._TABLE.findall(x or "")[:80]:
+        s = notes._cell(t)
+        if re.search(r"주권\s*상장\s*\(", s):
+            m = re.search(r"(코스닥)|(유가증권|코스피)|(코넥스)", s)
+            if m:
+                return "KYN"[m.lastindex - 1]
+            break
+    return now if now in ("Y", "K", "N") else None
+
+
+def _naver(code, until, since=None):
+    """네이버 일별 [(날짜, 종가, 거래량)] 최신순과 이름. 병합·분할이 있으면 종가만 소급되고 거래량은 그날 숫자 그대로다.
+
+    네이버는 오늘부터 거꾸로 몇 거래일만 준다 — since가 있으면 그날까지 닿게 센다."""
+    back = max(0, (dt.date.today() - dt.date.fromisoformat(min(until, since or until))).days)
+    r = requests.get(market.NAVER, params={"symbol": code, "timeframe": "day", "count": back * 5 // 7 + 400, "requestType": 0}, headers=_UA, timeout=40)
+    r.raise_for_status()
+    rows = sorted(((f"{a[:4]}-{a[4:6]}-{a[6:]}", float(p), float(v)) for a, p, v in re.findall(r'data="(\d{8})\|[^|]*\|[^|]*\|[^|]*\|([\d.]+)\|(\d+)"', r.text)), reverse=True)
+    rows = [x for x in rows if x[0] <= until]
+    if len(rows) < 30:
+        raise RuntimeError("네이버 시세가 없습니다.")
+    nm = re.search(r'\bname="([^"]*)"', r.text)
+    return rows, nm and nm.group(1)
+
+
+def _yahoo(symbol, until, since=None):
+    end = dt.date.fromisoformat(until) + dt.timedelta(days=1)
+    start = min(market.edate(end, -60), dt.date.fromisoformat(since or until) - dt.timedelta(days=30))
+    stamp = lambda d: int(dt.datetime(d.year, d.month, d.day, tzinfo=dt.timezone.utc).timestamp())
+    r = requests.get(f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol)}", params={"period1": stamp(start), "period2": stamp(end), "interval": "1d"}, headers=_UA, timeout=40)
+    r.raise_for_status()
+    res = ((r.json().get("chart") or {}).get("result") or [None])[0]
+    if not res:
+        raise RuntimeError("야후 파이낸스에 시세가 없습니다.")
+    return market.chart_rows(res, until), (res.get("meta") or {}).get("shortName")
+
+
+def closes(code, until, since=None):
+    """지수·종목 코드 → ([(날짜, 종가, …)] 최신순, 이름). 여섯 자리와 KOSPI·KOSDAQ은 네이버, 나머지는 야후. since까지는 꼭 닿게 받는다."""
+    if not _CODE.fullmatch(str(code or "")):
+        raise ValueError("지수 코드는 영문·숫자로 적어 주세요 (예: 091160, KOSDAQ, ^GSPC).")
+    return screen._memo(("inv_px", code, until, since), lambda: (_naver if code in ("KOSPI", "KOSDAQ") or re.fullmatch(r"\d[0-9A-Z]{5}", code) else _yahoo)(code, until, since), ttl=3600)
+
+
+def _at(rows, day):
+    """그날(쉬는 날이면 바로 앞)의 값."""
+    x = next((r for r in rows if r[0] <= day), None)
+    if not x:
+        raise RuntimeError(f"{day} 앞의 시세가 없습니다.")
+    return x
+
+
+def index_change(code, start, end):
+    """두 날 사이의 등락률 (%)."""
+    rows, name = closes(code, end, start)
+    a, b = _at(rows, start), _at(rows, end)
+    return {"code": code, "label": name or code, "old": a[1], "now": b[1], "d_old": a[0], "d_now": b[0], "chg": (b[1] / a[1] - 1) * 100}
+
+
+ABROAD = ("^GSPC", "미국 S&P 500")
+_RATES = (("010200000", "국고채 3년"), ("010300000", "회사채 AA- 3년"), ("010320000", "회사채 BBB- 3년"))
+
+
+def market_env(issue, close=None, rate=None):
+    """지수와 금리의 12개월 변화 → [{name, key, unit, old, now, d_old, d_now, chg, src} 또는 {name, why}]. 해외 지수는 발행일 전날까지 (그날 장은 한국의 밤에 끝난다)."""
+    close, rate, past, out = close or (lambda code, day: closes(code, day)[0]), rate or pubrate._item, market.edate(issue, -12).isoformat(), []
+    eve = (dt.date.fromisoformat(issue) - dt.timedelta(days=1)).isoformat()
+    for key, name, end, src in (("KOSPI", "코스피", issue, "네이버"), ("KOSDAQ", "코스닥", issue, "네이버"), (ABROAD[0], ABROAD[1], eve, "야후 파이낸스")):
+        try:
+            rows = close(key, end)
+            a, b = _at(rows, past), _at(rows, end)
+            out.append({"name": name, "key": key, "unit": "", "old": a[1], "now": b[1], "d_old": a[0], "d_now": b[0], "chg": (b[1] / a[1] - 1) * 100, "src": src})
+        except Exception as ex:
+            out.append({"name": name, "why": f"받지 못함 ({dart.scrub(str(ex))[:80]})"})
+    got = {}
+    for code, name in _RATES:
+        try:
+            (d0, v0), (d1, v1) = rate(code, past), rate(code, issue)
+            got[name] = r = {"name": name, "unit": "%", "old": v0, "now": v1, "d_old": dart._iso(d0), "d_now": dart._iso(d1), "src": "한국은행"}
+            out.append(r)
+        except Exception as ex:
+            out.append({"name": name, "why": f"받지 못함 ({dart.scrub(str(ex))[:80]})"})
+    base = got.get("국고채 3년")
+    for name in ("회사채 AA- 3년", "회사채 BBB- 3년"):
+        if base and name in got:
+            out.append({**got[name], "name": f"{name} − 국고채 3년", "old": got[name]["old"] - base["old"], "now": got[name]["now"] - base["now"]})
+    return out
+
+
+def then_px(rows, acts, issue, today=None):
+    """네이버 시세 → 발행일의 주식 단위로 맞춘 [(날짜, 종가, 거래량)]. 종가는 오늘까지의 병합·분할로 소급돼 있고 거래량은 그날 단위다."""
+    k0 = dart.price_divisor_after(acts, issue, today)[0]
+    return [(d, p / k0, v * k0 / dart.price_divisor_after(acts, d, today)[0]) for d, p, v in rows]
+
+
+def rf_curve(day):
+    pts = [(t, pubrate._item(code, day)[1]) for t, code in pubrate.RF_ITEMS]
+    return [round(engine._interp(pts, t), 4) for t in engine.RF_TENORS]
+
+
+def gather(rc):
+    """발행결정 하나 → 새 기록에 넣을 {corp, deal, facts, terms, loan, errs}. 근거 자료는 모두 발행일까지 접수된 것만 본다."""
+    corp, run = versions(rc)
+    use, first = pick(run)
+    raw, issue = use["raw"], use["pay"]
+    if not issue:
+        raise ValueError("발행결정에서 납입일을 읽지 못했습니다.")
+    if issue > dt.date.today().isoformat():
+        raise ValueError(f"아직 납입 전인 발행입니다 (납입일 {issue}) — 납입된 뒤에 고르세요.")
+    co, errs = dart.company(corp), []
+    stock = (co.get("stock_code") or "").strip()
+    if not stock:
+        raise ValueError("종목 코드가 없는 회사입니다 — 상장 회사의 전환사채만 다룹니다.")
+
+    def get(name, fn, none=None):
+        try:
+            return fn()
+        except dart.AfterAsOf:
+            raise
+        except Exception as ex:
+            errs.append(f"{name}: {dart.scrub(str(ex))[:160]}")
+            return none
+
+    with dart.asof(issue):
+        items = dart.disclosures(corp)
+        reps = balance.reports(corp, items)
+        rep, ann = reps[0] if reps else None, next((r for r in reps if r["type"] == "사업보고서"), None)
+        ax = get("사업보고서", lambda: dart.document_xml(ann["rcept_no"]), "") if ann else ""
+    mk, memo = market_of(ax, co.get("corp_cls")), []
+    with dart.asof(issue, market=mk):
+        rx = (ax if rep == ann else get("정기보고서", lambda: dart.document_xml(rep["rcept_no"]), "")) if rep else ""
+        since, names = listing._add_year(issue, -3), {d["rcept_no"]: d["report_nm"] for d in items}
+        urep, uses = get("자금 사용내역", lambda: funds.report_table(items, memo), (None, None))
+        raises = get("지난 조달", lambda: funds.bond_raises(corp, since, memo, names) + funds.rights_raises(items, since, memo), [])
+        raises = [r for r in raises if not (r["kind"] == "CB" and str(r["tm_no"]) == use["tm"] and r["first"] >= first["date"])]
+        for r in raises:
+            r["dead"] = funds._cancelled(r)
+        since3 = since.replace("-", "")
+        paid = [{**p, "rc": d["rcept_no"], "title": _nm(d), "date": dart._iso(d["rcept_dt"])} for d in items if d["rcept_dt"] >= since3 and re.search(r"발행\s*결과", _nm(d))
+                for p in [get("발행결과 공시", lambda d=d: paid_report(dart.plain(d["rcept_no"])))] if p][:20]
+        said = [{"d": d, "t": m.group(1)} for d in items if d["rcept_dt"] >= since3 and re.match(r"투자판단\s*관련\s*주요\s*경영\s*사항", _nm(d))
+                for m in [re.search(r"1\.\s*제목\s*(.+?)\s*2\.\s*주요\s*내용", get("주요경영사항 공시", lambda d=d: dart.plain(d["rcept_no"]), "") or "")] if m][:12]
+        loans = [(r, get("차입이자율", lambda t=t: own_loans(t), {"n": 0})) for r, t in ((rep, rx), (ann, ax)) if r]
+        lrep, loan = next(((x, q) for x, q in loans if q["n"]), (rep, {"n": 0}))
+        title = f"전환사채권발행결정{' 정정' if use['title'].startswith('[') else ''} ({use['date']})"
+        c = {"corp": corp, "stock": stock, "issue": issue, "market": mk, "kind": "CB", "tm": use["tm"], "raw": raw, "dx": dart.document_xml(use["rc"]), "f": dart.parse_cb(raw, "CB"),
+             "deal": {"rc": use["rc"], "title": title, "first": {k: first[k] for k in ("rc", "date", "amount", "pay")}}, "rep": rep, "ann": ann, "rx": rx, "ax": ax, "items": items,
+             "srep": get("재무제표", lambda: O.statements(rx), {}), "sann": get("사업보고서 재무제표", lambda: O.statements(ax), {}), "quarter": get("분기 손익", lambda: quarter(rx), {}) if rep != ann else {},
+             "sheet": get("재무상태표", lambda: repay.sheet_of(balance.balance_tables(rep["rcept_no"]))) if rep else None, "interest": get("이자비용", lambda: O.interest(ax), {}) if ax else {},
+             "listing": get("상장 유지 점검", lambda: listing.check(corp, issue)) if mk == "K" else None, "loan": loan, "lrep": lrep,
+             "out": get("미상환 사채 표", lambda: balance.outstanding(rep["rcept_no"]), []) if rep else [], "uses": uses, "urep": urep, "raises": raises, "paid": paid, "said": said, "seg": get("부문별 매출", lambda: segment.read(ax)) if ax else None,
+             "px": get("주가", lambda: then_px(_naver(stock, issue)[0], dart.actions_now(corp), issue), []), "mkt": get("시장 환경", lambda: market_env(issue)), "rf": get("무위험이자율", lambda: rf_curve(issue))}
+        got = facts(c)
+    val = lambda k: (c["f"].get(k) or {}).get("value")
+    cut = dart.cut_note(items)
+    return {"corp": {"code": corp, "name": raw.get("corp_name"), "stock": stock, "market": mk}, "facts": got, "terms": {k: v for k, v in c["f"].items()}, "loan": loan.get("max"), "errs": errs + ([cut] if cut else []) + memo,
+            "deal": {"kind": "CB", "tm": use["tm"], "issue": issue, "rc": use["rc"], "date": use["date"], "title": title, "first": c["deal"]["first"], "n": len([v for v in run if v["date"] <= issue]), "face": dart.num(raw.get("bd_fta")),
+                     "price": val("최초전환가격"), "conv": [val("전환초일"), val("전환말일")], "maturity": val("만기일"), "method": raw.get("bdis_mthn")},
+            "reports": [{"rc": r["rcept_no"], "t": r["report_nm"], "period": r["period"]} for r in (rep, ann) if r]}
+
+
+_UNPAID = re.compile(r"사채\s*원리금\s*미지급|회생절차\s*개시|파산\s*(?:신청|선고)")
+_BIG = re.compile(r"원리금\s*미지급|기한\s*이익|주식\s*병합|감자\s*결정|회생|파산|상장\s*폐지|매매\s*거래\s*정지|최대주주\s*변경")
+
+
+def outcome(d, hist, table, px, items, today, idx):
+    """발행 뒤에 일어난 일. px = [(날짜, 발행일 단위 종가, 그날 단위 종가)], idx = {KOSPI·KOSDAQ: 같은 기간 등락률 %}."""
+    deal, after_ = d["deal"], lambda day: day > d["deal"]["issue"]
+    issue, face, conv = deal["issue"], deal["face"], deal.get("conv") or [None, None]
+    f = flow(face, [h for h in hist if (h["date"] or "") >= issue], table, issue)
+    strikes = [(issue, deal["price"])] + [(h["date"], h["after"]) for h in hist if h["type"] == "refix" and h.get("after") and (h["date"] or "") >= issue]
+    hit = touched([(p[0], p[2]) for p in px], strikes, conv[0] or issue, min(conv[1] or deal.get("maturity") or today, today))
+    later = [x for x in items if after_(dart._iso(x["rcept_dt"])) and not _nm(x).startswith("[") and (_BIG.search(_nm(x)) or listing.classify(x["report_nm"])) and dart.own(x["report_nm"])]
+    unpaid = [x for x in later if _UNPAID.search(_nm(x)) and x.get("mine", True)]
+    left = f["left"] + f["gap"]
+    end = min(deal.get("maturity") or today, today)
+    a = next((p for p in sorted(px, reverse=True) if p[0] <= issue), None) or (min(px) if px else None)
+    b = next((p for p in sorted(px, reverse=True) if p[0] <= end), None)
+    ret = (b[1] / a[1] - 1) * 100 if a and b and b[0] > a[0] else None
+    mkt = (idx or {}).get({"K": "KOSDAQ", "Y": "KOSPI"}.get(d["corp"].get("market")))
+    return {"flow": f, "touched": hit, "strikes": strikes, "loss": True if unpaid and left > face * 0.001 else False if left <= face * 0.001 else None,
+            "events": [{"date": dart._iso(x["rcept_dt"]), "title": _nm(x), "rc": x["rcept_no"], "unpaid": x in unpaid} for x in sorted(later, key=lambda x: x["rcept_no"])][:40],
+            "period": [a[0], b[0]] if ret is not None else None, "ret": ret, "idx": idx or {}, "mkt": mkt, "own": ret - mkt if ret is not None and mkt is not None else None, "at": today}
+
+
+def fetch_outcome(d):
+    """발행 뒤의 공시 · 주가 · 지수를 모아 outcome으로."""
+    code, deal, today = d["corp"]["code"], d["deal"], dt.date.today().isoformat()
+    items = dart.disclosures(code, years=dt.date.today().year - int(deal["issue"][:4]) + 2)
+    hist = dart.history(code, deal["tm"], deal["kind"], items)
+    table = None
+    for rep in [r for r in balance.reports(code, items) if r["period"] > deal["issue"]][:2]:
+        hit = [r for r in balance.outstanding(rep["rcept_no"]) if r["seq"] == deal["tm"] and r["kind"] == deal["kind"]]
+        if hit:
+            table = {"date": rep["period"], "balance": sum(r["balance"] for r in hit), "rc": rep["rcept_no"]}
+            break
+    for x in items:
+        if _UNPAID.search(_nm(x)) and "원리금" in _nm(x):
+            x["mine"] = bool(re.search(rf"제?\s*{deal['tm']}\s*회", dart.plain(x["rcept_no"])))
+    acts = dart.corporate_actions(code, items)
+    k0 = dart.price_divisor_after(acts, deal["issue"], today)[0]
+    since, px_why = listing._add_year(deal["issue"], -1), None
+    try:
+        got = _naver(d["corp"]["stock"], today, since)[0]
+    except RuntimeError as ex:
+        got, px_why = [], f"{ex} 상장폐지됐으면 시세가 남지 않을 수 있습니다."
+    px = [(day, p / k0, p / dart.price_divisor_after(acts, day, today)[0]) for day, p, _ in got if day >= since]
+    end = min(deal.get("maturity") or today, today, max(px)[0] if px else today)
+    idx = {k: index_change(k, deal["issue"], end)["chg"] for k in ("KOSPI", "KOSDAQ")}
+    return {**outcome(d, hist, table, px, items, today, idx), "table": table, "px_why": px_why}
+
+
+def share_market(d, res):
+    """고른 업종지수로 다시 본 시장 몫 — 사업마다 지수가 모두 있을 때만."""
+    biz = [b for b in d["mine"].get("biz") or [] if b.get("share")]
+    if not (res or {}).get("period") or not any(b.get("code") for b in biz):
+        return None
+    rows, bad = [], []
+    for b in biz:
+        try:
+            chg = index_change(b["code"], *res["period"])["chg"] if b.get("code") else None
+        except Exception as ex:
+            chg = None
+            bad.append(f"{b['code']} — {dart.scrub(str(ex))[:80]}")
+        rows.append({**b, "chg": chg})
+    m = mix(rows)
+    return {"rows": rows, "avg": m["avg"], "why": "받지 못한 업종지수: " + " · ".join(bad) if bad else m["why"], "own": res["ret"] - m["avg"] if m["avg"] is not None and res.get("ret") is not None else None}
+
+
+JSON = "application/json; charset=utf-8"
+FIX = {"발행총액": 0, "최초전환가격": 0, "Refix최소": 0, "Put연회수": 0, "Call연회수": 0, "전환가조정연회수": 0, "표면이자율": 0, "만기이자율": 0, "YTP": 0, "YTC": 0, "Call한도": 0,
+       "만기일": 1, "Put초일": 1, "Put말일": 1, "Call초일": 1, "Call말일": 1}
+
+RULES = {
+    "groups": GROUPS, "items": [{"no": n, "group": g, "name": t, "what": w} for n, g, t, w in ITEMS], "grades": GRADES, "decide": DECIDE, "gate": GATE, "marks": MARKS,
+    "note": "공시로 확인할 수 있게 직접 정한 기준입니다. 좋음·보통·나쁨을 더한 총점은 내지 않습니다 — 12개 가운데 승패를 가를 2개를 고르는 것이 판단입니다.",
+    "how": [
+        ["발행일까지만", "사실 칸과 근거는 모두 납입일까지 접수된 공시에서 모읍니다. 같은 회차를 여러 번 정정했으면 납입일까지 나온 마지막 판을 씁니다. 납입일 뒤의 공시가 섞이면 저장하지 않습니다."],
+        ["본전 할인율", "이항모형(Temp 방식)으로 계산한 값이 발행액과 같아지는 할인율입니다. 이 할인율이 회사가 실제로 무는 이자율보다 높으면 투자자가 싸게 받은 조건, 낮으면 비싸게 받은 조건으로 읽습니다 — 실제 이자율로 다시 계산한 값이 발행액보다 큰지 작은지와 같은 말입니다. 전환권 값이 커서 이 할인율이 나오지 않는 건은 실제 이자율로 계산한 값이 발행액의 몇 %인지를 봅니다. 등급이 없는 회사의 할인율을 지어내지 않으려고 거꾸로 구합니다."],
+        ["구성요소", "본전 할인율에서 일반사채 · 전환권 · Put · Call의 값을 나눕니다. 합은 발행액입니다. 원문에서 읽지 못한 조건이 있으면 계산하지 않고 어느 칸인지 알립니다."],
+        ["약속을 지킨 비율", "자금 사용 · 납입 일정 · 실적 전망 · 시설투자 가운데 지킴이나 어김으로 확인된 것만 셉니다. 확인된 것이 3건이 안 되면 비율을 내지 않습니다."],
+        ["회사 몫과 시장 몫", "회사 몫 = 주가 수익률 − 시장 등락률. 시장은 사업별 업종지수를 매출 비중으로 가중한 값이고, 지수를 고르지 않았으면 코스피(코스닥)입니다."],
+        ["채점", "(확률 − 결과)²입니다. 맞으면 0에 가깝고, 늘 50%라고 하면 0.25입니다. 한 건으로는 실력과 운을 가를 수 없어 건수가 쌓인 평균을 봅니다."],
+        ["단순 예측", f"'{P_UP}'은 누구나 쓸 수 있는 숫자 {BASE_UP}%와 견줍니다 — 서울경제가 10년치 2,327건에서 한 번이라도 이익 구간에 든 비율입니다. 기사의 기준이 여기의 '종가가 그날의 전환가를 넘음'과 같은지는 확인하지 못했습니다."],
+        ["고정과 봉인", "판단을 고정하면 시각과 지문이 남고 프로그램이 고치기를 거절합니다. AI 판단과 결과는 고정하기 전에는 봉한 시각만 보입니다."],
+        ["기록 옮기기", "[내보내기]로 받은 파일을 다른 PC나 브라우저에서 [가져오기]합니다. 같은 회차끼리 맞추고, 고정한 기록은 바꾸지 않습니다. 고정한 뒤 바뀐 기록은 지문이 다르다고 알립니다."],
+    ],
+    "src": [{"t": "서울경제 2026-11-03 — 메자닌 2,327건", "url": "https://m.sedaily.com/article/20109124"}, {"t": "더벨 2026-04 — 메자닌 투자 기준", "url": "https://www.thebell.co.kr/front/newsview.asp?key=202604141658169440104423"}],
+}
+
+
+def refit(cid, fixed):
+    """원문에서 읽지 못한 조건을 직접 넣고 조건의 값을 다시 계산한다."""
+    d = _open_case(cid)
+    new = dict((d["facts"]["value"] or {}).get("fixed") or {})
+    for k, v in (fixed or {}).items():
+        if k not in FIX:
+            raise ValueError(f"직접 넣을 수 없는 칸입니다: {k}")
+        if v in (None, ""):
+            new.pop(k, None)
+            continue
+        v = dart.kdate(str(v)) if FIX[k] else _numeric(str(v).replace(",", ""))
+        if v is None:
+            raise ValueError(f"{k} 값을 읽지 못했습니다 — {'날짜는 2024-01-27처럼' if FIX[k] else '숫자로'} 적어 주세요.")
+        new[k] = v
+    price_it(d["facts"]["value"], d["terms"], d.get("loan"), new)
+    _write(_file(cid), d)
+
+
+def _result(cid):
+    """결과를 연다 — 봉해 둔 것이 없으면 모아서 봉하고, 고른 업종지수로 시장 몫을 센다."""
+    d = load(cid)
+    if not d.get("locked"):
+        raise ValueError("판단을 고정한 뒤에 결과를 엽니다.")
+    if "result" not in _read(_seal_file(cid), {}):
+        seal(cid, "result", fetch_outcome(d))
+    got = share_market(d, _unpack(_read(_seal_file(cid), {})["result"]["body"]))
+    if got:
+        d["after"]["share"] = got
+        _write(_file(cid), d)
+
+
+def _lock(cid):
+    lock(cid)
+    if "result" in _read(_seal_file(cid), {}):
+        _result(cid)
+
+
+def _again(cid):
+    """공시에서 사실을 다시 모은다 (내가 적은 칸과 원문 확인 표시는 그대로)."""
+    d = _open_case(cid)
+    new = gather(d["deal"]["rc"])
+    guard(new, new["deal"]["issue"])
+    fixed = (d["facts"].get("value") or {}).get("fixed") or {}
+    _write(_file(cid), {**d, **new})
+    if fixed:
+        refit(cid, fixed)
+
+
+def _do(method, name, q, st):
+    if method == "GET":
+        return (RULES if name == "rules" else cases() if name == "cases" else view(q.get("id")) if name == "case" else month(q.get("ym"), int(q.get("skip") or 0)) if name == "month"
+                else deals(q.get("corp")) if name == "deals" else export_all() if name == "export" else None)
+    cid = st.get("id")
+    if name == "new":
+        return {"id": create(gather(st.get("rc")))}
+    if name == "index":
+        return index_change(str(st.get("code") or ""), market.edate(st["issue"], -12).isoformat(), st["issue"])
+    act = {"save": lambda: save(cid, st.get("mine")), "fix": lambda: refit(cid, st.get("fixed")), "check": lambda: mark(cid, st.get("key"), st.get("state") or "", st.get("value") or "", st.get("memo") or ""),
+           "lock": lambda: _lock(cid), "after": lambda: after(cid, st.get("after")), "result": lambda: _result(cid), "again": lambda: _again(cid)}.get(name)
+    if act:
+        act()
+        return view(cid)
+    if name == "drop":
+        drop(cid, st.get("why"))
+        return cases()
+    if name == "import":
+        return {"report": import_all(st.get("bundle")), "cases": cases()}
+    return None
+
+
+def route(method, path, q, body):
+    try:
+        out = _do(method, path.rsplit("/", 1)[-1], q, json.loads(body or "{}") if method == "POST" else {})
+    except ValueError as ex:
+        return 400, {"error": str(ex)}, JSON, None
+    return (200, out, JSON, None) if out is not None else (404, {"error": "not found"}, JSON, None)
