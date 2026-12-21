@@ -353,10 +353,15 @@ def _canon(x):
     return int(x) if isinstance(x, float) and x.is_integer() else x
 
 
-def _print(d):
-    """고정한 내용의 지문 — 숫자 표기가 달라도(5000000000.0 · 5000000000) 같은 지문."""
-    body = json.dumps(_canon([d["mine"], d["facts"], d["deal"]]), ensure_ascii=False, sort_keys=True)
+def _print(d, canon=True):
+    """고정한 내용의 지문 — 숫자 표기가 달라도(5000000000.0 · 5000000000) 같은 지문. canon=False는 2026-12-21 낮까지의 옛 방식(표기 그대로)."""
+    body = json.dumps(_canon([d["mine"], d["facts"], d["deal"]]) if canon else [d["mine"], d["facts"], d["deal"]], ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+
+
+def _print_ok(d):
+    """고정한 지문이 지금 내용과 맞는가 — 옛 방식으로 고정한 기록도 인정한다."""
+    return d["locked"]["hash"] in (_print(d), _print(d, canon=False))
 
 
 def lock(cid):
@@ -451,7 +456,7 @@ def view(cid):
            "ratio": promises((d.get("facts") or {}).get("promise", {}).get("rows") or [], d["mine"].get("promise") or {}), "unfilled": unfilled(d["mine"])}
     if d.get("locked"):
         out["open"] = {k: _unpack(v["body"]) for k, v in s.items()}
-        out["tampered"] = _print(d) != d["locked"]["hash"]
+        out["tampered"] = not _print_ok(d)
         out["score"] = score(d, out["open"])
     return out
 
@@ -545,7 +550,7 @@ def _skip(out, d, why):
 
 def _moved(out, d, cid):
     """고정한 뒤 바뀐 기록이면 알린다 (들이기는 한다 — 화면에도 지문이 다르다고 뜬다)."""
-    if d.get("locked") and _print(d) != d["locked"]["hash"]:
+    if d.get("locked") and not _print_ok(d):
         out["warn"].append(f"{cid} {d['corp'].get('name') or ''} 제{d['deal'].get('tm')}회 — 판단을 고정한 뒤 바뀐 기록입니다 (지문이 다름).")
 
 
