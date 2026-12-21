@@ -1,6 +1,7 @@
 """㉙ 투자 케이스 — 발행일에 알 수 있던 공시만으로 사실을 모으고, 판단을 적어 고정한 뒤 결과와 맞춰 본다 (PC 대시보드 · 별도 사이트).
 
-순서: 회차 고르기 → 사실 모으기(자동) → 등급·판단·확률 적기(직접) → 고정(시각이 남고 프로그램이 고치기를 거절) → AI 판단·결과·채점 열림 → 놓친 것
+순서: 회차 고르기 → 사실 모으기 · 12개 항목 점수(자동, 기준표대로 0~10점) → 판단 · 확률 적기(적고 싶을 때만) → 고정(점수와 시각이 남고 프로그램이 고치기를 거절)
+      → AI 판단 · 결과 · 채점 열림 → 놓친 것
 - 사실은 모두 dart.asof(발행일) 안에서 모은다. 발행일 뒤에 접수된 공시가 근거로 섞이면 저장하지 않는다.
 - ④~⑦의 판정(빨강·노랑)은 가져오지 않는다. 원문에 적힌 글과 숫자, 그 자리만 옮긴다.
 - 등급이 없는 회사의 할인율을 지어내지 않는다. 계산값이 발행가와 같아지는 '본전 할인율'을 구해 실제 차입이자율 옆에 놓는다.
@@ -15,6 +16,7 @@ import hashlib
 import html
 import json
 import re
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from urllib.parse import quote
 
@@ -326,21 +328,11 @@ def save(cid, new):
 
 
 def unfilled(mine):
-    """고정하기 전에 채워야 할 칸."""
-    g, out = mine.get("grade") or {}, []
-    out += [f"{n}. {t} 등급" for n, _, t, _ in ITEMS if not g.get(n)]
-    two = [t for t in mine.get("two") or [] if t.get("no") in NAME and (t.get("why") or "").strip()]
-    if len({t["no"] for t in two}) < 2:
-        out.append("승패를 가를 2개와 그 이유")
-    if not (mine.get("cond_why") or "").strip():
-        out.append("왜 이 조건을 줬을까")
-    if not mine.get("decide"):
-        out.append("판단 (넣는다 · 안 넣는다 · 조건을 바꾸면 넣는다)")
-    elif mine["decide"] == DECIDE[2] and not (mine.get("terms") or "").strip():
+    """고정하기 전에 맞춰야 할 것. 등급은 기준표가 매기고, 내 판단 칸은 적고 싶을 때만 적는다 —
+    다만 '조건을 바꾸면 넣는다'를 골랐으면 바꿀 조건은 적는다 (무엇을 바꾸면 넣는지 없이는 판단이 되지 않는다)."""
+    out = []
+    if mine.get("decide") == DECIDE[2] and not (mine.get("terms") or "").strip():
         out.append("바꿀 조건")
-    out += [t for k, t in (("p_up", P_UP), ("p_loss", P_LOSS)) if mine.get(k) is None]
-    if not (mine.get("wrong") or "").strip():
-        out.append("내가 틀린다면 이유")
     return out
 
 
@@ -353,15 +345,18 @@ def _canon(x):
     return int(x) if isinstance(x, float) and x.is_integer() else x
 
 
-def _print(d, canon=True):
-    """고정한 내용의 지문 — 숫자 표기가 달라도(5000000000.0 · 5000000000) 같은 지문. canon=False는 2026-12-21 낮까지의 옛 방식(표기 그대로)."""
-    body = json.dumps(_canon([d["mine"], d["facts"], d["deal"]]) if canon else [d["mine"], d["facts"], d["deal"]], ensure_ascii=False, sort_keys=True)
+def _print(d, canon=True, auto=None):
+    """고정한 내용의 지문 — 숫자 표기가 달라도(5000000000.0 · 5000000000) 같은 지문. canon=False는 2026-12-21 낮까지의 옛 방식(표기 그대로).
+    auto = 고정할 때 남긴 점수 (있으면 지문에 같이 넣는다 — 남긴 점수를 고쳐도 알아챈다)."""
+    part = [d["mine"], d["facts"], d["deal"]] + ([auto] if auto is not None else [])
+    body = json.dumps(_canon(part) if canon else part, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
 
 
 def _print_ok(d):
     """고정한 지문이 지금 내용과 맞는가 — 옛 방식으로 고정한 기록도 인정한다."""
-    return d["locked"]["hash"] in (_print(d), _print(d, canon=False))
+    a = d["locked"].get("auto")
+    return d["locked"]["hash"] in (_print(d, auto=a), _print(d, canon=False, auto=a))
 
 
 def lock(cid):
@@ -371,7 +366,8 @@ def lock(cid):
     miss = unfilled(d["mine"])
     if miss:
         raise ValueError("아직 빈칸이 있습니다: " + " · ".join(miss))
-    d["locked"] = {"at": _now(), "hash": _print(d)}
+    auto = auto_score(d)
+    d["locked"] = {"at": _now(), "hash": _print(d, auto=auto), "auto": auto}
     _write(_file(cid), d)
     return d
 
@@ -453,7 +449,15 @@ def view(cid):
     """화면에 보낼 기록. 고정하기 전에는 봉한 것의 시각과 지문만."""
     d, s = load(cid), _read(_seal_file(cid), {})
     out = {**{k: v for k, v in d.items() if k not in ("terms", "loan")}, "seal": {k: {"at": v["at"], "hash": v["hash"]} for k, v in s.items()}, "open": None, "score": None, "tampered": False,
-           "ratio": promises((d.get("facts") or {}).get("promise", {}).get("rows") or [], d["mine"].get("promise") or {}), "unfilled": unfilled(d["mine"])}
+           "ratio": promises((d.get("facts") or {}).get("promise", {}).get("rows") or [], d["mine"].get("promise") or {}), "unfilled": unfilled(d["mine"]), "auto_now": None}
+    fz = (d.get("locked") or {}).get("auto")
+    if fz:
+        out["locked"] = {k: v for k, v in d["locked"].items() if k != "auto"}
+        out["auto"] = {**fz, "frozen": True}
+        if fz.get("ver") != SCORE_VER:
+            out["auto_now"] = {**auto_score(d), "frozen": False}
+    else:
+        out["auto"] = {**auto_score(d), "frozen": False}
     if d.get("locked"):
         out["open"] = {k: _unpack(v["body"]) for k, v in s.items()}
         out["tampered"] = not _print_ok(d)
@@ -1692,6 +1696,7 @@ def gather(rc):
              "out": get("미상환 사채 표", lambda: balance.outstanding(rep["rcept_no"]), []) if rep else [], "uses": uses, "urep": urep, "raises": raises, "paid": paid, "said": said, "seg": get("부문별 매출", lambda: segment.read(ax)) if ax else None,
              "px": get("주가", lambda: then_px(_naver(stock, issue)[0], dart.actions_now(corp), issue), []), "mkt": get("시장 환경", lambda: market_env(issue)), "rf": get("무위험이자율", lambda: rf_curve(issue))}
         got = facts(c)
+        got["measure"] = measure(c)
     val = lambda k: (c["f"].get(k) or {}).get("value")
     cut = dart.cut_note(items)
     return {"corp": {"code": corp, "name": raw.get("corp_name"), "stock": stock, "market": mk}, "facts": got, "terms": {k: v for k, v in c["f"].items()}, "loan": loan.get("max"), "errs": errs + ([cut] if cut else []) + memo,
@@ -1768,15 +1773,610 @@ def share_market(d, res):
     return {"rows": rows, "avg": m["avg"], "why": "받지 못한 업종지수: " + " · ".join(bad) if bad else m["why"], "own": res["ret"] - m["avg"] if m["avg"] is not None and res.get("ret") is not None else None}
 
 
+SCORE_VER = 1
+GATE_LOW = 3
+MY = "내 기준"
+_LAW = "외부감사법 제11조 ① (감사인 지정 사유, 시행 2025.4.1.)"
+_KIS = "한국신용평가 「제조업 평가방법론(2026)」 2026.01.28 p.5"
+_FSS = "금감원 보도자료 2025-02-24 「상장회사 결산시즌에 발생하는 불공정거래행위에 유의하세요!」"
+_OK4 = [["==", "ok", 10, "여유"], ["==", "near", 5, "가까움"], ["==", "risk", 2, "위험"], ["==", "hit", 0, "걸림"]]
+_ST4 = {b[1]: b[3] for b in _OK4}
+_LS = (("rev", "매출액"), ("loss", "세전 계속사업손실"), ("erosion", "자본잠식률"), ("equity", "자기자본"), ("mcap", "시가총액"), ("price", "주가 (동전주)"),
+       ("penalty", "불성실공시 벌점"), ("filing", "정기보고서 제출"))
+_GROWTH = [[">=", 20, 10], [">=", 5, 7], [">=", -5, 5], [">=", -20, 3], ["else", None, 0, "-20% 미만"]]
+_RUN3 = [["==", 0, 10], ["==", 1, 5], ["==", 2, 2], ["else", None, 0, "3년"]]
+
+
+def _p(key, name, unit, bands, src=MY):
+    return {"key": key, "name": name, "unit": unit, "bands": bands, "src": src}
+
+
+def _cap(key, op, x, top, label, src=MY):
+    return {"key": key, "op": op, "x": x, "max": top, "label": label, "src": src}
+
+
+AUTO = {1: {
+    "1": {"parts": [
+        _p("cash_cover", "현금 ÷ 1년 안에 갚을 차입금", "배", [["==", "갚을 차입금 없음", 10], [">=", 2, 10], [">=", 1, 7], [">=", 0.5, 4], ["else", None, 1, "0.5배 미만"]]),
+        _p("icr", "이자보상배율 (영업이익 ÷ 이자비용, 별도)", "배",
+           [["==", "이자비용 없음", 10], ["==", "영업손실", 0], [">=", 6, 10], [">=", 3, 8], [">=", 1.5, 6], [">=", 1, 4], ["else", None, 2, "1배 미만"]],
+           "1배 — 한국은행 금융안정보고서(2025.12) p.34 각주 53의 한계기업(이자보상배율 3년 연속 1 미만) · " + _LAW + " 6호 다목 / "
+           "1.5 · 3 · 6배 — " + _KIS + " EBITDA/이자비용의 BB · BBB · A 경계를 빌림(그 표는 EBITDA 기준) / 점수는 내 기준"),
+        _p("cfo_neg", "영업현금흐름이 0보다 작은 해 (최근 해부터 이어진, 별도)", "년", _RUN3, "3년 — " + _LAW + " 6호 나목(3개 사업연도 연속 0 미만) / 1 · 2년과 점수는 내 기준"),
+        _p("debt_ratio", "부채비율 (부채총계 ÷ 자본총계)", "%",
+           [["==", "완전자본잠식", 0], ["<=", 80, 10], ["<=", 120, 8], ["<=", 200, 6], ["<=", 300, 4], ["<=", 450, 2], ["else", None, 0, "450% 넘음"]],
+           "80 · 120 · 200 · 300 · 450% — " + _KIS + " 부채비율의 AA · A · BBB · BB · B 경계, 자본총계가 0 이하이면 CCC(같은 방법론 p.14 주3) / 점수는 내 기준")],
+          "caps": [_cap("going", "==", True, 2, "감사보고서에 계속기업 관련 중요한 불확실성")]},
+    "2": {"parts": [_p(f"ls_{k}", f"{n} (④ 코스닥 요건)", "", _OK4, "코스닥시장 상장규정 — ④ 상장 유지 점검의 판정 그대로 / 점수는 내 기준") for k, n in _LS] + [
+        _p("erosion_y", "자본잠식률 (유가증권시장)", "%", [["<=", 0, 10, "잠식 없음"], ["<", 50, 4], ["else", None, 0, "50% 이상"]],
+           "50% — 한국거래소 유가증권시장 결산 안내(KIND 2026-02-02 공지) p.3: 자본잠식률 50% 이상이면 관리종목, 자본잠식률 = (자본금 − 자기자본) ÷ 자본금 / 점수는 내 기준"),
+        _p("exch_bad", "최근 1년 거래소 조치 공시 (관리종목 · 불성실공시 · 실질심사처럼 ④가 빨간색으로 묶는 것)", "건", [["==", 0, 10], ["==", 1, 4], ["else", None, 0, "2건 이상"]])],
+          "caps": [_cap("ls_worst", "==", "hit", 1, "④ 요건 하나가 이미 걸림"), _cap("ls_worst", "==", "risk", 3, "④ 요건 하나가 위험"),
+                   _cap("ls_worst", "==", "near", 6, "④ 요건 하나가 가까움"),
+                   _cap("erosion_y", ">=", 50, 1, "유가증권시장 자본잠식률 50% 이상", "50% — 한국거래소 유가증권시장 결산 안내(KIND 2026-02-02 공지) p.3 / 상한 1점은 내 기준")]},
+    "3": {"parts": [
+        _p("rev_growth", "매출 증가율 (최근 사업연도, 연결)", "%", _GROWTH),
+        _p("op_neg", "영업손실이 이어진 해 (최근 해부터, 연결)", "년", _RUN3),
+        _p("ytd_growth", "올해 누적 매출 증가율 (작년 같은 기간과)", "%", _GROWTH)]},
+    "4": {"parts": [
+        _p("opinion", "감사의견 (최근 사업연도, 별도 · 연결 가운데 나쁜 쪽)", "", [["==", "적정", 10], ["==", "한정", 2], ["else", None, 0, "부적정 · 의견거절"]]),
+        _p("auditor_chg", "감사인이 바뀐 횟수 (감사의견 표의 3년과 올해)", "번", [["==", 0, 10], ["==", 1, 5], ["else", None, 2, "2번 이상"]]),
+        _p("icfr", "내부회계관리제도 감사 · 검토 의견 (최근 사업연도)", "", [["==", "적정", 10], ["else", None, 0, "중요한 취약점 · 적정 아님"]]),
+        _p("refile", "다시 내거나 늦춘 보고서 (3년)", "건", [["==", 0, 10], ["<=", 2, 6], ["<=", 5, 3], ["else", None, 0, "6건 이상"]],
+           "내 기준 — 근거: " + _FSS + " p.3 (조사한 18개사 가운데 감사의견 비적정 9곳 · 감사보고서 제출 지연 6곳)")],
+          "caps": [_cap("opinion", "!=", "적정", 0, "감사의견이 적정이 아님")]},
+    "5": {"parts": [
+        _p("grave_n", "횡령 · 배임 · 회생 · 파산 · 부도 · 지급정지 공시 (3년)", "건", [["==", 0, 10], ["else", None, 0, "1건 이상"]]),
+        _p("offbook_n", "그 밖의 우발 공시 — 소송 · 가압류 · 채무보증 · 담보제공 · 금전대여 · 특수관계인 (3년)", "건", [["==", 0, 10], ["<=", 2, 6], ["<=", 5, 3], ["else", None, 0, "6건 이상"]])],
+          "caps": [_cap("grave_n", ">=", 1, 1, "횡령 · 배임 · 회생 같은 공시가 있음")]},
+    "6": {"parts": [
+        _p("owner_rate", "최대주주와 특수관계인 지분율", "%", [[">=", 43.1, 10], [">=", 26.9, 6], [">=", 15, 3], ["else", None, 1, "15% 미만"]],
+           "43.1 · 26.9% — " + _FSS + " p.4 (불공정거래가 있던 18개사의 최대주주 평균 지분율 26.9%, 다른 상장사 43.1%) / 15%와 점수는 내 기준"),
+        _p("owner_chg", "최대주주변경 공시 (3년)", "건", [["==", 0, 10], ["==", 1, 5], ["else", None, 0, "2건 이상"]], "2건 — " + _LAW + " 11호(과거 3년간 최대주주 변경 2회 이상) / 1건과 점수는 내 기준"),
+        _p("ceo_chg", "대표이사변경 공시 (3년)", "건", [["==", 0, 10], ["==", 1, 7], ["==", 2, 4], ["else", None, 0, "3건 이상"]], "3건 — " + _LAW + " 11호(과거 3년간 대표이사 교체 3회 이상) / 1 · 2건과 점수는 내 기준"),
+        _p("pledge_n", "주식담보 공시 (3년)", "건", [["==", 0, 10], ["==", 1, 5], ["else", None, 2, "2건 이상"]])]},
+    "7": {"parts": [
+        _p("repay_share", "이번 돈 가운데 채무상환자금", "%", [["==", 0, 10], ["<=", 30, 7], ["<=", 60, 4], ["else", None, 1, "60% 넘음"]]),
+        _p("mna_share", "이번 돈 가운데 타법인 증권 취득자금", "%", [["==", 0, 10], ["<=", 30, 6], ["<=", 60, 3], ["else", None, 1, "60% 넘음"]]),
+        _p("promise_rate", "지난 약속을 지킨 비율 (확인된 것 3건 이상일 때)", "%", [[">=", 90, 10], [">=", 70, 6], [">=", 50, 3], ["else", None, 0, "50% 미만"]])]},
+    "8": {"parts": [
+        _p("v2p", "회사의 실제 차입이자율로 계산한 값 ÷ 발행액", "%", [[">=", 110, 10], [">=", 100, 7], [">=", 90, 4], ["else", None, 1, "90% 미만"]]),
+        _p("put_m", "Put(조기상환청구권) 시작 — 발행 뒤", "개월", [["==", "Put 없음", 0], ["<=", 12, 10], ["<=", 24, 7], ["<=", 36, 3], ["else", None, 0, "36개월 넘음"]]),
+        _p("call_pct", "Call(매도청구권) 한도", "%", [["==", "Call 없음", 10], ["<=", 30, 6], ["<=", 50, 3], ["else", None, 0, "50% 넘음"]]),
+        _p("refix_floor", "리픽싱 하한 ÷ 최초 전환가", "%", [["==", "리픽싱 없음", 3], ["<=", 70, 10], ["<=", 80, 6], ["else", None, 3, "80% 넘음"]],
+           "70% — 증권의 발행 및 공시 등에 관한 규정의 시가하락 조정 하한(금감원 보도자료 2023-07-25 p.2) / 점수는 내 기준")]},
+    "9": {"parts": [_p("secured", "이 사채의 담보 · 보증", "", [["==", "있음", 10], ["==", "없음", 3]])]},
+    "10": {"parts": [
+        _p("fin_share", "금융회사(증권 · 운용 · 은행 · 보험 · 캐피탈 · 신탁)가 받은 비율", "%", [[">=", 50, 10], [">=", 20, 6], [">", 0, 3], ["else", None, 1, "없음"]]),
+        _p("pool_share", "투자조합이 받은 비율", "%", [["==", 0, 10], ["<=", 30, 6], ["<=", 60, 3], ["else", None, 0, "60% 넘음"]],
+           "내 기준 — 근거: 금감원 보도자료 2023-07-25 「사모CB 악용 불공정거래 기획조사 진행경과」 p.4 (조사 40건 가운데 27건이 투자조합 · 투자회사를 거쳐 인수)"),
+        _p("rel_n", "회사 · 대주주와 관계가 적힌 투자자", "곳", [["==", 0, 10], ["else", None, 3, "1곳 이상"]])]},
+    "11": {"parts": [
+        _p("days_sell", "전환 주식을 다 팔 날 수 (전환 주식 ÷ 60거래일 하루 평균 거래량)", "일", [["<=", 5, 10], ["<=", 20, 7], ["<=", 60, 4], ["<=", 120, 2], ["else", None, 0, "120일 넘음"]]),
+        _p("tv60", "하루 평균 거래대금 (60거래일)", "억원", [[">=", 10, 10], [">=", 3, 7], [">=", 1, 4], ["else", None, 1, "1억원 미만"]])]},
+    "12": {"parts": [
+        _p("dilution", "이번 것까지 전환될 수 있는 주식 ÷ 발행주식총수", "%", [["<=", 5, 10], ["<=", 10, 7], ["<=", 20, 4], ["<=", 30, 2], ["else", None, 0, "30% 넘음"]]),
+        _p("prior_n", "먼저 나가 남은 회차 (발행결정의 미상환 표)", "개", [["==", 0, 10], ["==", 1, 6], ["==", 2, 3], ["else", None, 1, "3개 이상"]])]},
+}}
+
+
+def _isnum(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _hit(op, v, x):
+    """잰 값 v가 비교(op, 기준값 x)에 드는가. 참거짓은 숫자와 섞지 않는다 (True ≠ 1). 숫자 비교에 글이 오면 들지 않는다."""
+    if op == "else":
+        return True
+    if op in ("==", "!="):
+        same = isinstance(v, bool) == isinstance(x, bool) and v == x
+        return same if op == "==" else not same
+    if not (_isnum(v) and _isnum(x)):
+        return False
+    return {">=": v >= x, "<=": v <= x, "<": v < x, ">": v > x}[op]
+
+
+def band_of(bands, v):
+    """잰 값이 드는 첫 구간. 값이 없으면 None — 0점으로 메우지 않는다."""
+    return None if v is None else next((b for b in bands if _hit(b[0], v, b[1])), None)
+
+
+def band(bands, v):
+    b = band_of(bands, v)
+    return b[2] if b else None
+
+
+def _n(x):
+    return f"{int(x):,}" if float(x).is_integer() else re.sub(r"\.?0+$", "", f"{x:,.2f}")
+
+
+def band_say(b, unit=""):
+    """구간 → 화면 글 ('2배 이상' · '100% 이하' · '그 밖')."""
+    op, x = b[0], b[1]
+    if len(b) > 3 and b[3]:
+        return b[3]
+    if op == "else":
+        return "그 밖"
+    if isinstance(x, bool):
+        return "있음" if x == (op == "==") else "없음"
+    t = f"{_n(x)}{unit}" if _isnum(x) else str(x)
+    return {">=": f"{t} 이상", "<=": f"{t} 이하", "<": f"{t} 미만", ">": f"{t} 초과", "==": t, "!=": f"{t} 아님"}[op]
+
+
+def _half_up(x):
+    return float(Decimal(str(x)).quantize(Decimal("0.1"), ROUND_HALF_UP))
+
+
+def score_item(spec, m):
+    """항목 하나 → {score: 0~10(소수 한 자리) | None, seen, need, parts, cap, caps, why}.
+    해당 없는 잴 것은 세지 않는다. 잰 것이 셀 것의 절반이 안 되면 점수를 내지 않는다. 상한에 걸리면 그 상한까지만."""
+    parts = []
+    for p in spec["parts"]:
+        x = m.get(p["key"]) or {"v": None, "why": "잰 값이 없습니다"}
+        b = None if x.get("na") else band_of(p["bands"], x.get("v"))
+        parts.append({"key": p["key"], "name": p["name"], "v": x.get("v"), "show": x.get("show"), "note": x.get("note"), "ev": x.get("ev"), "na": bool(x.get("na")),
+                      "pt": b[2] if b else None, "band": band_say(b, p["unit"]) if b else None,
+                      "why": None if b else (x.get("why") or ("해당 없음" if x.get("na") else "구간에 들지 않습니다"))})
+    caps = []
+    for k in spec.get("caps") or []:
+        x = m.get(k["key"]) or {}
+        caps.append({"label": k["label"], "max": k["max"], "src": k["src"], "hit": None if x.get("v") is None else _hit(k["op"], x["v"], k["x"]),
+                     "na": bool(x.get("na")), "show": x.get("show"), "why": x.get("why")})
+    need = [r for r in parts if not r["na"]]
+    got = [r["pt"] for r in need if r["pt"] is not None]
+    out = {"score": None, "seen": len(got), "need": len(need), "parts": parts, "cap": None, "caps": caps, "why": None}
+    if not need:
+        out["why"] = "잴 것이 모두 해당 없음"
+    elif len(got) * 2 < len(need):
+        out["why"] = f"잰 것이 {len(got)}/{len(need)}개로 절반이 안 됩니다"
+    else:
+        s = _half_up(sum(got) / len(got))
+        top = min((c for c in caps if c["hit"]), key=lambda c: c["max"], default=None)
+        if top and s > top["max"]:
+            s, out["cap"] = float(top["max"]), top
+        out["score"] = s
+    return out
+
+
+def _term(d, k):
+    """조건 하나 → (공시가 말한 조건인가, 값). 직접 넣은 값(조건의 값 칸)이 먼저. 공시가 말했는데 못 읽은 칸은 (True, None) — holes()와 같은 셈."""
+    fx = ((d.get("facts") or {}).get("value") or {}).get("fixed") or {}
+    if k in fx:
+        return True, fx[k]
+    t = (d.get("terms") or {}).get(k)
+    if not t:
+        return False, None
+    return t.get("value") is not None or t.get("conf") == "low", t.get("value")
+
+
+def _v(v, show, note="", ev=None):
+    return {"v": v, "show": show, "note": note, **({"ev": ev} if ev else {})}
+
+
+def _no(why):
+    return {"v": None, "why": why}
+
+
+def _na(why):
+    return {"v": None, "na": True, "why": why}
+
+
+def _late(d):
+    """기록을 열 때 재는 것 — 약속 (직접 표시가 먼저) · 조건의 값 · 발행 조건 (직접 넣은 조건이 먼저)."""
+    f, out = d.get("facts") or {}, {}
+    pr = promises((f.get("promise") or {}).get("rows") or [], (d.get("mine") or {}).get("promise") or {})
+    out["promise_rate"] = (_v(pr["ratio"] * 100, _pct(pr["ratio"], 0), f"확인된 약속 {pr['seen']}건 가운데 {pr['kept']}건 지킴 (약속 칸 — 직접 표시가 자동 표시보다 먼저)")
+                           if pr["ratio"] is not None else _no(f"지킴 · 어김으로 확인된 약속이 {pr['seen']}건 — 3건이 안 되면 비율을 내지 않습니다"))
+    val = f.get("value") or {}
+    w = val.get("worth")
+    if w and w.get("at_loan") and w.get("face"):
+        a = w["at_loan"]
+        out["v2p"] = _v(a["total"] / w["face"] * 100, _pct(a["total"] / w["face"]), f"실제 이자율 연 {_n(a['rate'])}%로 계산한 값 {_won(a['total'])} ÷ 발행액 {_won(w['face'])} (조건의 값 칸)")
+    elif w:
+        out["v2p"] = _no("회사의 실제 차입이자율을 찾지 못해 그 이자율로 계산하지 않았습니다")
+    else:
+        out["v2p"] = _no("조건의 값을 계산하지 않았습니다" + (f" — 읽지 못한 조건: {' · '.join(val['holes'])}" if val.get("holes") else ""))
+    issue = d["deal"]["issue"]
+    on, put = _term(d, "Put초일")
+    if not on:
+        out["put_m"] = _v("Put 없음", "Put 없음", "발행결정에 조기상환청구권(Put) 조항이 없습니다")
+    elif not put:
+        out["put_m"] = _no("Put 시작일을 읽지 못했습니다 — 조건의 값 칸에서 직접 넣으면 잽니다")
+    else:
+        mo = dart.months_between(issue, put)
+        out["put_m"] = _v(mo, f"{_n(round(mo, 1))}개월", f"발행 {issue} → Put 시작 {put}")
+    on, _ = _term(d, "Call초일")
+    lim = _term(d, "Call한도")[1]
+    if not on or lim == 0:
+        out["call_pct"] = _v("Call 없음", "Call 없음", "발행결정에 매도청구권(Call) 조항이 없거나 한도가 0")
+    elif lim is None:
+        out["call_pct"] = _no("Call 한도를 읽지 못했습니다 — 조건의 값 칸에서 직접 넣으면 잽니다")
+    else:
+        pc = lim * 100 if lim <= 1 else lim
+        out["call_pct"] = _v(pc, f"{_n(pc)}%", "발행금액 가운데 회사 · 지정한 사람이 사 갈 수 있는 비율")
+    how, low, k0 = _term(d, "상하향조정")[1], _term(d, "Refix최소")[1], _term(d, "최초전환가격")[1]
+    if how == "일반":
+        out["refix_floor"] = _v("리픽싱 없음", "시가하락 조정 없음", "발행결정에 주가가 내리면 전환가를 낮추는 조항이 없습니다")
+    elif how in ("하", "상하") and low and k0:
+        out["refix_floor"] = _v(low / k0 * 100, _pct(low / k0, 0), f"하한 {_n(low)}원 ÷ 최초 전환가 {_n(k0)}원" + (" · 주가가 오르면 다시 올리는 조항도 있음" if how == "상하" else ""))
+    else:
+        out["refix_floor"] = _no("리픽싱 조항이나 하한을 읽지 못했습니다")
+    return out
+
+
+def auto_score(d, ver=None):
+    """기록 → {ver, items: {번호: score_item 결과}, low: 가장 낮은 두 항목, gate: 관문 항목 가운데 GATE_LOW 미만, why}."""
+    ver = ver or SCORE_VER
+    f = d.get("facts") or {}
+    m = {**(f.get("measure") or {}), **_late(d)}
+    items = {n: score_item(spec, m) for n, spec in AUTO[ver].items()}
+    done = [n for n, x in items.items() if x["score"] is not None]
+    return {"ver": ver, "items": items, "low": sorted(done, key=lambda n: (items[n]["score"], int(n)))[:2],
+            "gate": [n for n in GATE if items[n]["score"] is not None and items[n]["score"] < GATE_LOW],
+            "why": None if "measure" in f else "점수를 매기기 전에 모은 기록이라 잰 값이 없습니다 — ‘사실 다시 모으기’를 누르면 매깁니다 (적은 글과 원문 확인 표시는 그대로 둡니다)"}
+
+
+def rules_auto(ver=None):
+    """화면의 기준표 — 잴 것마다 구간 글 · 점수 · 출처, 상한."""
+    ver = ver or SCORE_VER
+    return {"ver": ver, "gate_low": GATE_LOW, "gate": list(GATE),
+            "items": {n: {"parts": [{**p, "say": [band_say(b, p["unit"]) for b in p["bands"]]} for p in s["parts"]],
+                          "caps": [{**k, "say": f"{k['label']} → 최대 {_n(k['max'])}점"} for k in s.get("caps") or []]} for n, s in AUTO[ver].items()}}
+
+
+_MEASURES = []
+
+
+def _measure(*keys):
+    def wrap(fn):
+        _MEASURES.append((keys, fn))
+        return fn
+    return wrap
+
+
+def measure(c):
+    """점수에 쓸 값을 잰다 — 하나가 깨져도 나머지는 잰다. 못 잰 것은 까닭을 남긴다."""
+    out = {}
+    for keys, fn in _MEASURES:
+        try:
+            got = fn(c)
+        except Exception as ex:
+            got = {k: _no(f"재는 중에 멈췄습니다 ({type(ex).__name__})") for k in keys}
+        out.update({k: got.get(k) or _no("잰 값이 없습니다") for k in keys})
+    return out
+
+
+def _rowof(c, key, first="S"):
+    """사업보고서 재무제표의 한 줄 → (별도 · 연결, 줄). first 쪽이 먼저."""
+    for b in (first, "SC".replace(first, "")):
+        r = ((((c["sann"] or {}).get(b) or {}).get("rows")) or {}).get(key)
+        if r and r.get("vals") and r["vals"][0] is not None:
+            return b, r
+    return None, None
+
+
+@_measure("cash_cover")
+def _m_cash(c):
+    sh, rep = c["sheet"], c["rep"]
+    if not sh:
+        return {"cash_cover": _no("재무상태표를 읽지 못했습니다")}
+    if not sh["cash"]:
+        return {"cash_cover": _no("재무상태표에서 현금및현금성자산 줄을 찾지 못했습니다")}
+    cash, owe = sum(x["v"] for x in sh["cash"] + sh["near"]), sum(x["v"] for x in sh["debt"] + (sh["mez"].get("유동") or []))
+    where = f"{rep['period']} {sh['scope']} 재무상태표" if rep else "재무상태표"
+    ev = _ev(rep["rcept_no"], _rtitle(rep, "재무상태표")) if rep else None
+    if owe <= 0:
+        return {"cash_cover": _v("갚을 차입금 없음", "1년 안 차입금 줄 없음", f"{where} · 현금과 단기금융상품 {_won(cash)}", ev)}
+    return {"cash_cover": _v(cash / owe, f"{_n(round(cash / owe, 2))}배", f"현금과 단기금융상품 {_won(cash)} ÷ 1년 안 차입금(전환사채 등 포함) {_won(owe)} · {where}", ev)}
+
+
+@_measure("icr")
+def _m_icr(c):
+    it, s = c["interest"] or {}, (c["sann"] or {}).get("S") or {}
+    op = (s.get("rows") or {}).get("op") or {}
+    if it.get("cur") is None:
+        return {"icr": _no("이자비용: " + (it.get("why") or "사업보고서 별도 주석에서 읽지 못했습니다"))}
+    if not op.get("vals") or op["vals"][0] is None or op.get("unit") is None:
+        return {"icr": _no("사업보고서 별도 손익계산서에서 영업이익 줄을 읽지 못했습니다")}
+    o, i = op["vals"][0], it["cur"]
+    note = f"{(s.get('years') or [{}])[0].get('end', '')[:4]}년 별도 영업이익 {_won(o)} ÷ 이자비용 {_won(i)} (사업보고서)"
+    if o <= 0:
+        return {"icr": _v("영업손실", f"영업손실 {_won(o)}", note)}
+    if not i:
+        return {"icr": _v("이자비용 없음", "이자비용 없음", note)}
+    return {"icr": _v(o / i, f"{_n(round(o / i, 2))}배", note)}
+
+
+@_measure("cfo_neg")
+def _m_cfo(c):
+    b, r = _rowof(c, "cfo", "S")
+    if not r:
+        return {"cfo_neg": _no("사업보고서에서 영업활동현금흐름 줄을 찾지 못했습니다")}
+    n = O._streak(r["vals"])
+    return {"cfo_neg": _v(n, f"{n}년 이어짐" if n else "최근 해 0 이상", f"{_BN[b]} {_series(c['sann'][b], 'cfo')}")}
+
+
+@_measure("debt_ratio")
+def _m_debt(c):
+    b = "S" if (c["srep"] or {}).get("S") else "C"
+    st = (((c["srep"] or {}).get(b) or {}).get("rows")) or {}
+    li, eq = st.get("liab"), st.get("equity")
+    if not (li and eq and li["vals"][0] is not None and eq["vals"][0] is not None):
+        return {"debt_ratio": _no("최근 정기보고서에서 부채총계 · 자본총계 줄을 찾지 못했습니다")}
+    a, e = li["vals"][0], eq["vals"][0]
+    w = (lambda v: _won(v)) if li.get("unit") else (lambda v: f"{v:,.0f}")
+    where = f"{c['rep']['period']} {_BN[b]}" if c.get("rep") else _BN[b]
+    if e <= 0:
+        return {"debt_ratio": _v("완전자본잠식", f"자본총계 {w(e)} (완전자본잠식)", f"{where} · 부채총계 {w(a)}")}
+    return {"debt_ratio": _v(a / e * 100, _pct(a / e, 0), f"{where} · 부채총계 {w(a)} ÷ 자본총계 {w(e)}")}
+
+
+@_measure("going")
+def _m_going(c):
+    y = next((y for y in (O.audit_opinions(c["ax"]) if c["ax"] else []) if y["n"] == 1 and (y["sep"] or y["con"])), None)
+    if not y:
+        return {"going": _no("사업보고서에서 감사의견 표를 읽지 못했습니다")}
+    said = [s["uct"] for s in (y["sep"], y["con"]) if s and not O._none(s.get("uct"))]
+    return {"going": _v(bool(said), "있음" if said else "없음", f"{y['year']} 감사의견 표의 '계속기업 관련 중요한 불확실성' 칸" + (f": {O._clip(said[0], 80)}" if said else ""))}
+
+
+@_measure(*[f"ls_{k}" for k, _ in _LS], "ls_worst", "erosion_y", "exch_bad")
+def _m_listing(c):
+    out, mk = {}, c["market"]
+    if mk != "K":
+        why = "유가증권시장 회사 — ④는 코스닥 요건입니다" if mk == "Y" else "코스닥 회사가 아닙니다 — ④는 코스닥 요건입니다"
+        out.update({f"ls_{k}": _na(why) for k, _ in _LS}, ls_worst=_na(why))
+    elif not (c["listing"] or {}).get("rows"):
+        out.update({f"ls_{k}": _no("④ 상장 유지 점검을 하지 못했습니다") for k, _ in _LS}, ls_worst=_no("④ 상장 유지 점검을 하지 못했습니다"))
+    else:
+        rows, seen = {r["key"]: r for r in c["listing"]["rows"]}, []
+        for k, _ in _LS:
+            r = rows.get(k)
+            if not r:
+                out[f"ls_{k}"] = _no("④ 결과에 이 요건 줄이 없습니다")
+            elif r["status"] == "ok" and any(str(t).endswith("부터 시행") for t in r.get("lines") or []):
+                out[f"ls_{k}"] = _na("발행일에는 아직 시행 전인 요건")
+            elif r["status"] not in _ST4:
+                out[f"ls_{k}"] = _no("④가 판정하지 못했습니다" + (f" — {r['lines'][0]}" if r.get("lines") else ""))
+            else:
+                v, lim = str(r.get("value") or ""), str(r.get("limit") or "")
+                out[f"ls_{k}"] = _v(r["status"], _ST4[r["status"]] + (f" · {v}" if v not in ("", "-") else "") + (f" (기준 {lim})" if lim not in ("", "-") else ""),
+                                    f"④ 상장 유지 점검 ({c['issue']} 기준)", next((e for e in r.get("evs") or [] if e), None))
+                seen.append(r["status"])
+        out["ls_worst"] = _v(max(seen, key=listing.ST.get), _ST4[max(seen, key=listing.ST.get)], "④ 요건 가운데 가장 가까운 것") if seen else _no("④가 판정한 요건이 없습니다")
+    if mk == "Y":
+        b = "C" if (c["srep"] or {}).get("C") else "S"
+        st = (c["srep"] or {}).get(b) or {}
+        cap = next((r for r in (st.get("full") or {}).get("BS") or [] if re.fullmatch(r"(?:납입)?자본금", _sq(O._NUMBERING.sub("", r["label"])))), None)
+        eq = (st.get("rows") or {}).get("equity")
+        if cap and eq and cap["vals"][0] and eq["vals"][0] is not None:
+            a, e = cap["vals"][0], eq["vals"][0]
+            out["erosion_y"] = _v((a - e) / a * 100, _pct((a - e) / a, 0) if e < a else "잠식 없음", f"{c['rep']['period']} {_BN[b]} · 자본금 {_won(a)} · 자본총계 {_won(e)}")
+        else:
+            out["erosion_y"] = _no("최근 정기보고서에서 자본금 · 자본총계 줄을 찾지 못했습니다")
+    else:
+        out["erosion_y"] = _na("코스닥 회사는 ④의 자본잠식률로 봅니다" if mk == "K" else "유가증권시장 회사가 아닙니다")
+    since = listing._add_year(c["issue"], -1)
+    evs = [e for e in listing.events(c["items"], c["issue"], years=1, limit=200) if e["tone"] == "bad" and e["date"] >= since]
+    n = sum(e["n"] for e in evs)
+    out["exch_bad"] = _v(n, f"{n}건" if n else "없음", " · ".join(f"{e['date']} {e['title']}" for e in evs[:4]) or f"{since} ~ {c['issue']} 공시 목록")
+    return out
+
+
+@_measure("rev_growth", "op_neg", "ytd_growth")
+def _m_biz(c):
+    out = {}
+    b, r = _rowof(c, "rev", "C")
+    if not r or len(r["vals"]) < 2 or r["vals"][1] is None:
+        out["rev_growth"] = _no("사업보고서에서 두 해 매출을 읽지 못했습니다")
+    elif r["vals"][1] <= 0:
+        out["rev_growth"] = _no("작년 매출이 0 이하라 증가율을 내지 않습니다")
+    else:
+        g = (r["vals"][0] / r["vals"][1] - 1) * 100
+        out["rev_growth"] = _v(g, f"{g:+.0f}%", f"{_BN[b]} {_series(c['sann'][b], 'rev', 2)}")
+    b, r = _rowof(c, "op", "C")
+    if r:
+        n = O._streak(r["vals"])
+        out["op_neg"] = _v(n, f"{n}년 이어짐" if n else "최근 해 흑자", f"{_BN[b]} {_series(c['sann'][b], 'op')}")
+    else:
+        out["op_neg"] = _no("사업보고서에서 영업이익 줄을 찾지 못했습니다")
+    if not _interim(c):
+        out["ytd_growth"] = _na("사업보고서 뒤에 나온 분기 · 반기보고서가 없습니다")
+    else:
+        b = next((b for b in ("C", "S") if ((c["quarter"] or {}).get(b) or {}).get("rev")), None)
+        now, old = c["quarter"][b]["rev"][:2] if b else (None, None)
+        if now is None or not old or old <= 0:
+            out["ytd_growth"] = _no("분기 · 반기보고서 손익계산서에서 올해 누적과 작년 같은 기간을 가려 읽지 못했습니다")
+        else:
+            g = (now / old - 1) * 100
+            out["ytd_growth"] = _v(g, f"{g:+.0f}%", f"{c['rep']['period']}까지 {_BN[b]} 누적 {_won(now)} · 작년 같은 기간 {_won(old)}")
+    return out
+
+
+_OPS = ("적정", "한정", "부적정", "의견거절")
+
+
+def _opin(t):
+    t = _sq(t or "")
+    if not t or O._none(t):
+        return None
+    return "의견거절" if "거절" in t else "부적정" if "부적정" in t else "한정" if "한정" in t else "적정" if "적정" in t else None
+
+
+def _firm(t):
+    return re.sub(r"\s|\(주\)|주식회사|유한회사|회계법인|감사반", "", t or "")
+
+
+def _icfr_op(r):
+    t = _sq(r.get("op") or "")
+    if not (O._none(r.get("frg")) and O._none(r.get("mfrg"))) or re.search(r"부적정|의견거절|한정", t):
+        return "적정 아님"
+    if re.search(r"적정|발견되지(?:아니|않)|해당사항없|없(?:음|습니다)", t):
+        return "적정"
+    return "적정 아님" if "취약점" in t else None
+
+
+@_measure("opinion", "auditor_chg", "icfr", "refile")
+def _m_audit(c):
+    out, x = {}, c["ax"]
+    ys = [y for y in (O.audit_opinions(x) if x else []) if y["sep"] or y["con"]]
+    y = next((y for y in ys if y["n"] == 1), None)
+    got = [o for o in (_opin((s or {}).get("op")) for s in ((y["sep"], y["con"]) if y else ())) if o]
+    out["opinion"] = (_v(max(got, key=_OPS.index), max(got, key=_OPS.index), f"{y['year']} 감사의견 (별도 · 연결)") if got else
+                      _no(f"{y['year']} 감사의견 칸을 가려 읽지 못했습니다" if y else "사업보고서에서 감사의견 표를 읽지 못했습니다"))
+    cur = next((q for q in (O.audit_opinions(c["rx"]) if c["rx"] and _interim(c) else []) if q["n"] == 1 and (q["sep"] or q["con"])), None)
+    names, seen = [], set()
+    for q in ([cur] if cur else []) + sorted(ys, key=lambda q: q["n"]):
+        who = ((q["sep"] or q["con"]) or {}).get("aur")
+        if q["year"] not in seen and not O._none(who):
+            seen.add(q["year"])
+            names.append((q["year"], who))
+    if len(names) < 2:
+        out["auditor_chg"] = _no("감사인 이름을 두 해 이상 읽지 못했습니다")
+    else:
+        n = sum(_firm(a[1]) != _firm(b[1]) for a, b in zip(names, names[1:]))
+        out["auditor_chg"] = _v(n, f"{n}번" if n else "바뀌지 않음", " · ".join(f"{yr} {who}" for yr, who in names))
+    ic = [r for r in (O.icfr_tables(x) if x else []) if r["n"] == 1]
+    ops = [o for o in map(_icfr_op, ic) if o]
+    if ops:
+        v = "적정 아님" if "적정 아님" in ops else "적정"
+        out["icfr"] = _v(v, v, f"{ic[0]['year']} 내부회계관리제도 표: " + " / ".join(f"{r['side']} {r['tp'] or ''} {O._clip(r['op'], 40)}".strip() for r in ic))
+    else:
+        out["icfr"] = _no("내부회계관리제도 의견 칸을 가려 읽지 못했습니다" if ic else "사업보고서에 내부회계관리제도 표가 없습니다 (글로만 적었거나 읽지 못함)")
+    fixes, nfix, ext = O.refilings(c["items"], c["issue"])
+    n = len(fixes) + len(nfix) + len(ext)
+    out["refile"] = _v(n, f"{n}건" if n else "없음", f"정기보고서 정정 {len(fixes)} · 감사보고서 제출 공시 정정 {len(nfix)} · 제출기한 연장 · 지연 {len(ext)} (발행일 앞 3년)")
+    return out
+
+
+_GRAVE = re.compile(r"횡령|배임|회생|파산|부도|지급\s*정지|당좌\s*거래\s*정지")
+
+
+@_measure("grave_n", "offbook_n")
+def _m_offbook(c):
+    ds = _filings(c, _OFFBOOK, skip=re.compile(r"주식\s*담보|주식\s*등의\s*대량"))
+    grave = [d for d in ds if _GRAVE.search(_nm(d))]
+    rest = [d for d in ds if not _GRAVE.search(_nm(d))]
+    say = lambda xs: " · ".join(f"{dart._iso(d['rcept_dt'])} {_nm(d)}" for d in xs[:4]) or "발행일 앞 3년 공시 목록에 없음"
+    return {"grave_n": _v(len(grave), f"{len(grave)}건" if grave else "없음", say(grave)), "offbook_n": _v(len(rest), f"{len(rest)}건" if rest else "없음", say(rest))}
+
+
+@_measure("owner_rate", "owner_chg", "ceo_chg", "pledge_n")
+def _m_owner(c):
+    out = {}
+    both = [(x, rep) for x, rep in ((c["rx"], c["rep"]), (c["ax"], c["ann"])) if x]
+    h, rep = next(((h, rep) for x, rep in both for h in [O.holders(x)] if h["owner"]), (None, None))
+    v = None
+    if h:
+        tot, own = dart.num((h["total"] or {}).get("rate")), dart.num(h["owner"].get("rate"))
+        v = tot if tot is not None else own
+    out["owner_rate"] = (_v(v, f"{_n(v)}%", f"{h['base'] or rep['period']} {_rtitle(rep)} — " + ("최대주주와 특수관계인 합계" if tot is not None else "최대주주 혼자 (합계 칸 없음)"))
+                         if v is not None else _no("정기보고서에서 최대주주 지분율을 읽지 못했습니다"))
+    g = O.gov_events(c["items"], c["issue"])
+    for k, name in (("owner", "owner_chg"), ("ceo", "ceo_chg")):
+        out[name] = _v(len(g[k]), f"{len(g[k])}건" if g[k] else "없음", " · ".join(f"{dart._iso(d['rcept_dt'])} {_nm(d)}" for d in g[k][:4]) or "발행일 앞 3년 공시 목록에 없음")
+    pl = _filings(c, re.compile(r"주식\s*담보"))
+    out["pledge_n"] = _v(len(pl), f"{len(pl)}건" if pl else "없음", " · ".join(f"{dart._iso(d['rcept_dt'])} {_nm(d)}" for d in pl[:4]) or "발행일 앞 3년 공시 목록에 없음")
+    return out
+
+
+@_measure("repay_share", "mna_share")
+def _m_use(c):
+    raw = c["raw"] or {}
+    face = dart.num(raw.get("bd_fta"))
+    if not face or not any(dart.num(raw.get(f"fdpp_{k}")) for k, _ in funds.PURPOSE):
+        why = "발행결정에서 권면총액이나 자금조달 목적별 금액을 읽지 못했습니다"
+        return {"repay_share": _no(why), "mna_share": _no(why)}
+    amt = lambda k: dart.num(raw.get(f"fdpp_{k}")) or 0.0
+    out = {}
+    for key, k, name in (("repay_share", "dtrp", "채무상환자금"), ("mna_share", "ocsa", "타법인 증권 취득자금")):
+        out[key] = _v(amt(k) / face * 100, _pct(amt(k) / face, 0), (f"{name} {_won(amt(k))} ÷ 권면총액 {_won(face)}" if amt(k) else f"{name} 없음 · 권면총액 {_won(face)}") + " (발행결정의 자금조달 목적)")
+    return out
+
+
+@_measure("secured")
+def _m_secured(c):
+    raw = c["raw"] or {}
+    cell = lambda code: next((d[code] for d in _coded_rows(c["dx"], code)), None)
+    wty, mor, kind = cell("WTY_ORG") or raw.get("grint"), cell("MOR_OFR"), _sq(raw.get("bd_knd") or "")
+    yes = [t for t in (wty, mor) if t is not None and not O._none(t)]
+    note = "발행결정의 보증기관 · 담보제공 칸 · 사채의 종류" + (f" ({raw.get('bd_knd')})" if kind else "")
+    if yes or re.search(r"담보부|(?<!무)보증", kind):
+        return {"secured": _v("있음", "있음" + (f" — {O._clip(yes[0], 40)}" if yes else ""), note)}
+    if wty is None and mor is None and not kind:
+        return {"secured": _no("발행결정에서 보증기관 · 담보 칸을 읽지 못했습니다")}
+    return {"secured": _v("없음", "없음", note)}
+
+
+_FIN = re.compile(r"증권|자산운용|운용|은행|보험|캐피탈|신탁")
+
+
+@_measure("fin_share", "pool_share", "rel_n")
+def _m_investors(c):
+    got = investors(c["dx"])
+    if not got:
+        why = "발행결정에서 투자자 표를 읽지 못했습니다"
+        return {"fin_share": _no(why), "pool_share": _no(why), "rel_n": _no(why)}
+    rel = [r for r in got if r["rel"] and not re.search(r"없|해당\s*사항|무관", r["rel"])]
+    out = {"rel_n": _v(len(rel), f"{len(rel)}곳" if rel else "없음", " · ".join(f"{r['name']}: {r['rel']}" for r in rel[:3]) or "발행 대상자 표의 '회사 또는 최대주주와의 관계' 칸")}
+    if any(r["amount"] is None for r in got):
+        why = "투자자별 금액의 단위를 읽지 못했습니다"
+        return {**out, "fin_share": _no(why), "pool_share": _no(why)}
+    total = sum(r["amount"] for r in got)
+    pool = [r for r in got if "조합" in r["name"] and "신탁업자" not in r["name"]]
+    fin = [r for r in got if r not in pool and _FIN.search(f"{r['name']} {r['etc']}")]
+    for key, xs, name in (("fin_share", fin, "금융회사"), ("pool_share", pool, "투자조합")):
+        s = sum(r["amount"] for r in xs)
+        out[key] = _v(s / total * 100 if total else 0.0, _pct(s / total, 0) if total else "0%", f"{name} {len(xs)}곳 {_won(s)} ÷ 투자자 합계 {_won(total)}" + (f" — {' · '.join(r['name'] for r in xs[:3])}" if xs else ""))
+    return out
+
+
+@_measure("days_sell", "tv60")
+def _m_trade(c):
+    xs = sorted(p for p in c["px"] or [] if p[0] <= c["issue"])[-60:]
+    if len(xs) < 20:
+        why = f"발행일까지 거래일이 {len(xs)}일치뿐이라 재지 않았습니다 (20거래일 이상일 때만)"
+        return {"days_sell": _no(why), "tv60": _no(why)}
+    vol, tv = sum(p[2] or 0 for p in xs) / len(xs), sum(p[1] * (p[2] or 0) for p in xs) / len(xs)
+    span = f"{xs[0][0]} ~ {xs[-1][0]} {len(xs)}거래일"
+    q = (c["f"].get("전환주식수") or {}).get("value")
+    out = {"tv60": _v(tv / EOK, _won(tv), f"{span} 종가 × 거래량의 평균 · {SRC}")}
+    if not q:
+        out["days_sell"] = _no("발행결정에서 전환에 따라 발행할 주식 수를 읽지 못했습니다")
+    elif not vol:
+        out["days_sell"] = _v("거래 없음", "그 기간 거래 없음", span)
+    else:
+        out["days_sell"] = _v(q / vol, f"{_n(round(q / vol, 1))}일", f"전환 주식 {_shares(q)} ÷ 하루 평균 {_shares(vol)} · {span}")
+    return out
+
+
+@_measure("dilution", "prior_n")
+def _m_overhang(c):
+    o = overhang(c["dx"])
+    if not o:
+        why = "발행결정에 미상환 사채권 표가 없습니다 (예전 서식이거나 읽지 못함)"
+        return {"dilution": _no(why), "prior_n": _no(why)}
+    rate = o["rate"] if o["rate"] is not None else (o["shares"] / o["issued"] * 100 if o["shares"] and o["issued"] else None)
+    return {"prior_n": _v(len(o["rows"]), f"{len(o['rows'])}개" if o["rows"] else "없음", " · ".join(r["name"] for r in o["rows"][:4]) or "발행결정의 미상환 표에 적힌 것 없음"),
+            "dilution": (_v(rate, f"{_n(round(rate, 1))}%", (f"{_shares(o['shares'])} ÷ 발행주식총수 {o['issued']:,.0f}주" if o["shares"] and o["issued"] else "발행결정에 적힌 비율"))
+                         if rate is not None else _no("미상환 표에서 주식 수 · 발행주식총수를 읽지 못했습니다"))}
+
+
 JSON = "application/json; charset=utf-8"
 FIX = {"발행총액": 0, "최초전환가격": 0, "Refix최소": 0, "Put연회수": 0, "Call연회수": 0, "전환가조정연회수": 0, "표면이자율": 0, "만기이자율": 0, "YTP": 0, "YTC": 0, "Call한도": 0,
        "만기일": 1, "Put초일": 1, "Put말일": 1, "Call초일": 1, "Call말일": 1}
 
 RULES = {
     "groups": GROUPS, "items": [{"no": n, "group": g, "name": t, "what": w} for n, g, t, w in ITEMS], "grades": GRADES, "decide": DECIDE, "gate": GATE, "marks": MARKS,
-    "note": "공시로 확인할 수 있게 직접 정한 기준입니다. 좋음·보통·나쁨을 더한 총점은 내지 않습니다 — 12개 가운데 승패를 가를 2개를 고르는 것이 판단입니다.",
+    "note": "공시로 확인할 수 있게 직접 정한 기준입니다. 12개 항목마다 잴 것과 구간을 정해 두고 0~10점을 매깁니다 — 구간에 출처가 있으면 출처를, 없으면 '내 기준'이라고 적었습니다. "
+            "항목끼리 더한 총점은 내지 않습니다 — 항목끼리 비중을 정할 근거가 없어서입니다.",
+    "auto": rules_auto(),
     "how": [
         ["발행일까지만", "사실 칸과 근거는 모두 납입일까지 접수된 공시에서 모읍니다. 같은 회차를 여러 번 정정했으면 납입일까지 나온 마지막 판을 씁니다. 납입일 뒤의 공시가 섞이면 저장하지 않습니다."],
+        ["점수 매기는 법", "항목마다 잴 것을 공시와 시세로 재고, 기준표의 구간에 넣어 0~10점을 줍니다. 항목 점수는 잰 것들의 평균(소수 한 자리 반올림)이고, "
+                          "상한에 걸리면 상한까지만입니다. 해당 없는 잴 것은 세지 않고, 잰 것이 절반이 안 되면 '확인 못 함'으로 둡니다 — 못 잰 칸을 0점이나 기본값으로 메우지 않습니다."],
+        ["관문 항목", f"상환 능력 · 상장 유지 · 대주주·경영진 가운데 {GATE_LOW}점 미만이 있으면 '안 넣는다'에서 시작합니다. 가장 낮은 두 항목은 저절로 위에 보입니다."],
+        ["기준표 판", f"지금 기준표는 {SCORE_VER}판입니다. 판단을 고정하면 그때의 점수와 판이 기록에 남습니다. 기준을 바꾸면 판을 올리고, 이미 고정한 기록은 고정할 때의 점수를 그대로 두고 새 판 점수를 따로 보여 줍니다."],
         ["본전 할인율", "이항모형(Temp 방식)으로 계산한 값이 발행액과 같아지는 할인율입니다. 이 할인율이 회사가 실제로 무는 이자율보다 높으면 투자자가 싸게 받은 조건, 낮으면 비싸게 받은 조건으로 읽습니다 — 실제 이자율로 다시 계산한 값이 발행액보다 큰지 작은지와 같은 말입니다. 전환권 값이 커서 이 할인율이 나오지 않는 건은 실제 이자율로 계산한 값이 발행액의 몇 %인지를 봅니다. 등급이 없는 회사의 할인율을 지어내지 않으려고 거꾸로 구합니다."],
         ["구성요소", "본전 할인율에서 일반사채 · 전환권 · Put · Call의 값을 나눕니다. 합은 발행액입니다. 원문에서 읽지 못한 조건이 있으면 계산하지 않고 어느 칸인지 알립니다."],
         ["약속을 지킨 비율", "자금 사용 · 납입 일정 · 실적 전망 · 시설투자 가운데 지킴이나 어김으로 확인된 것만 셉니다. 확인된 것이 3건이 안 되면 비율을 내지 않습니다."],

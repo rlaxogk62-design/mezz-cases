@@ -23,7 +23,7 @@ table.ivlist tr.on td { background: #F6F8EC; }
 .ivnav { margin: 14px 0 0; }
 .ivdrop { display: flex; gap: 8px; margin-top: 10px; max-width: 620px; } .ivdrop button { white-space: nowrap; }
 
-/* 12개 항목 — 접힌 줄에는 이름 · 볼 것 · 등급, 펼치면 왼쪽 사실 · 오른쪽 내 칸 */
+/* 12개 항목 — 접힌 줄에는 이름 · 볼 것 · 점수 막대, 펼치면 점수 내역(잰 값 → 구간 → 점수) 아래 공시에서 옮긴 사실 */
 #ivAll { margin-left: auto; }
 .ivgrp { margin: 22px 0 4px; font-size: 13px; font-weight: 700; color: var(--accent); } .ivgrp:first-of-type { margin-top: 4px; }
 .ivitem { border-top: 1px solid var(--line); } .ivitem:last-of-type { border-bottom: 1px solid var(--line); }
@@ -32,12 +32,30 @@ table.ivlist tr.on td { background: #F6F8EC; }
 .ivitem > summary .no { flex: 0 0 22px; font: 600 13px var(--mono); color: var(--muted); }
 .ivitem > summary b { flex: 0 0 auto; color: var(--ink); font-size: 15px; }
 .ivitem > summary .q { flex: 1 1 auto; min-width: 0; color: var(--muted); font-size: 13px; word-break: keep-all; }
-.ivitem > summary .g { flex: 0 0 auto; } .ivitem > summary:hover b { color: var(--accent); }
-.bkpill.ivnone { background: transparent; box-shadow: inset 0 0 0 1px var(--line); font-weight: 400; }
-.ivbody { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 28px; padding: 2px 0 20px 32px; }
-.ivleft { min-width: 0; }
-.ivmine { border-left: 1px solid var(--line); padding-left: 24px; } .ivmine .chips { margin: 2px 0 12px; }
-.ivmine textarea { margin-top: 4px; }
+.ivitem > summary:hover > b { color: var(--accent); }
+.ivitem > summary .g { flex: 0 0 auto; align-self: center; display: inline-flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 168px; }
+.ivbar { display: block; width: 104px; height: 6px; border-radius: 99px; background: var(--line); overflow: hidden; }
+.ivbar i { display: block; height: 100%; border-radius: 99px; background: var(--ink); } .ivbar.bad i { background: var(--bad); }
+.ivsc { min-width: 30px; text-align: right; font: 600 14px var(--mono); color: var(--ink); }
+.ivnew { font-size: 11.5px; color: var(--info); white-space: nowrap; } .ivcapd { font-size: 11px; color: var(--warn); }
+.ivbody { padding: 2px 0 20px 32px; }
+table.ivscore { width: 100%; max-width: 980px; border-collapse: collapse; table-layout: fixed; font-size: 13.5px; }
+table.ivscore th { padding: 0 10px 6px 0; text-align: left; font: 600 12px var(--sans); color: var(--ink); border-bottom: 1px solid var(--ink); }
+table.ivscore td { padding: 8px 10px 8px 0; vertical-align: top; line-height: 1.55; border-top: 1px solid var(--line); overflow-wrap: anywhere; word-break: keep-all; }
+table.ivscore tr.h + tr td { border-top: 0; }
+table.ivscore .k { width: 30%; color: var(--text); } table.ivscore .b { width: 17%; color: var(--text); }
+table.ivscore .n { width: 66px; padding-right: 0; text-align: right; font: 600 14px var(--mono); color: var(--ink); } table.ivscore th.n { font: 600 12px var(--sans); }
+table.ivscore .v { color: var(--ink); font-weight: 600; } table.ivscore td .evbtn { margin-left: 6px; } table.ivscore small { display: block; color: var(--muted); font-size: 12px; }
+table.ivscore tr.off .n { font: 400 12px var(--sans); color: var(--muted); }
+ul.ivcaps { margin: 8px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.6; color: var(--text); }
+.ivbody .kfsay { margin: 10px 0 6px; } .ivbody .kfsay .muted { font-size: 12.5px; margin-left: 4px; }
+#ivAuto .alert { margin: 4px 0 10px; }
+.ivlow { display: flex; flex-wrap: wrap; gap: 6px; } .ivlow .mini b { margin-left: 4px; font-family: var(--mono); }
+#ivRules tr[id], #ivRuleT { scroll-margin-top: 124px; }
+.ivband { display: inline-block; margin: 0 12px 3px 0; white-space: nowrap; }
+.ivband em { margin-left: 5px; padding: 0 5px; border-radius: 4px; background: var(--surface-2); font: normal 600 12px var(--mono); color: var(--ink); }
+table.ivrule td:first-child { white-space: normal; min-width: 110px; } table.ivrule td:nth-child(2) { min-width: 170px; } table.ivrule td:nth-child(3) { min-width: 200px; }
+table.ivrule tr.ivcap td { color: var(--warn); } table.ivrule tr.ivcap td small { color: var(--text); }
 table.ivfact { width: 100%; border-collapse: collapse; font-size: 13.5px; table-layout: fixed; }
 table.ivfact th { width: 27%; text-align: left; font-weight: 500; color: var(--text); padding: 7px 14px 7px 0; vertical-align: top; word-break: keep-all; overflow-wrap: anywhere; }
 table.ivfact td { padding: 7px 10px 7px 0; vertical-align: top; overflow-wrap: anywhere; word-break: keep-all; line-height: 1.6; }
@@ -68,21 +86,26 @@ dl.ivin { display: grid; grid-template-columns: repeat(3, auto 1fr); gap: 4px 14
 .ivbiz [data-b="code"], #ivAb { flex: 0 1 150px !important; font-family: var(--mono); } .ivbiz .chg { color: var(--text); } .ivbiz .chg b { color: var(--ink); } .ivbiz .chg small { color: var(--muted); }
 .ivbiz .tags { gap: 4px 16px; } .ivbiz .tags label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); cursor: pointer; } .ivbiz .tags input { width: auto; margin: 0; }
 table.ivprom select { min-width: 92px; padding: 5px 8px; }
-.ivtwoq { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 8px; max-width: 980px; margin-bottom: 8px; }
 .ivps { display: flex; flex-wrap: wrap; gap: 4px 40px; } .ivps label { font-weight: 600; color: var(--ink); } .ivps label small { display: block; font-weight: 400; color: var(--muted); margin-top: 4px; max-width: 320px; } .ivps select { min-width: 190px; }
 .ivleft2 { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 18px; font-size: 13px; } .ivleft2 b { color: var(--warn); } .ivleft2 > span { color: var(--text); } .ivleft2 > span::before { content: "· "; color: var(--muted); }
 .ivlocked { margin-top: 18px; padding: 12px 14px; background: var(--good-bg); border-radius: 4px; font-size: 13.5px; color: var(--ink); }
 .ivai { line-height: 1.8; max-width: 980px; color: var(--ink); }
 
 @container (max-width: 880px) {
-  .ivbody { grid-template-columns: minmax(0, 1fr); gap: 14px; padding-left: 0; } .ivmine { border-left: 0; padding-left: 0; max-width: 620px; }
+  .ivbody { padding-left: 0; }
   .ivtwo { grid-template-columns: minmax(0, 1fr); } dl.ivin { grid-template-columns: auto 1fr; }
 }
 @container (max-width: 620px) {
   .ivitem > summary { flex-wrap: wrap; } .ivitem > summary .q { order: 5; flex-basis: 100%; padding-left: 32px; } .ivitem > summary .g { margin-left: auto; }
   table.ivfact, table.ivfact tbody, table.ivfact tr, table.ivfact th, table.ivfact td { display: block; width: auto !important; } table.ivfact tr { padding: 8px 0; } table.ivfact tr + tr { border-top: 1px solid var(--line); } table.ivfact tr + tr > * { border-top: 0; }
   table.ivfact th, table.ivfact td { padding: 0; } table.ivfact td.t { text-align: left; margin-top: 4px; } td.t .evbtn { margin: 0 6px 0 0; } .ivck { display: inline-block; margin: 0 8px 0 0; }
-  .ivtwoq { grid-template-columns: minmax(0, 1fr); } .ivdrop { flex-wrap: wrap; }
+  .ivdrop { flex-wrap: wrap; }
+  .ivitem > summary .g { min-width: 0; } .ivbar { width: 72px; }
+  table.ivscore, table.ivscore tbody, table.ivscore tr, table.ivscore td { display: block; width: auto !important; } table.ivscore tr.h { display: none; }
+  table.ivscore tr { padding: 8px 0; border-top: 1px solid var(--line); } table.ivscore tr.h + tr { border-top: 0; } table.ivscore td { padding: 0; border: 0; }
+  table.ivscore td.k { font-weight: 600; color: var(--ink); margin-bottom: 2px; }
+  table.ivscore td.b, table.ivscore td.n { display: inline-block; margin: 4px 14px 0 0; text-align: left; }
+  table.ivscore td.b::before { content: "구간 "; color: var(--muted); font-size: 12px; } table.ivscore td.n::before { content: "점수 "; color: var(--muted); font: 400 12px var(--sans); }
   table.ivprom, table.ivprom tbody, table.ivprom tr, #invTab table.ivprom td { display: block; min-width: 0; } table.ivprom tr:first-child { display: none; } table.ivprom tr { padding: 10px 0; border-bottom: 1px solid var(--line); }
   #invTab table.ivprom td { border: 0; padding: 2px 0; text-align: left; white-space: normal; } #invTab table.ivprom td:nth-child(n + 4) { display: inline-block; margin: 6px 12px 0 0; vertical-align: middle; }
 }

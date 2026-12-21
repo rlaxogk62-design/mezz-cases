@@ -1,6 +1,6 @@
 /* ㉙ 투자 케이스 화면 — 자료 모으기·계산·저장은 invest.py. PC 대시보드와 별도 사이트(build_web.py --site=invest) 두 곳에서 쓴다.
  * 기록은 PC는 data/invest 폴더, 별도 사이트는 그 브라우저의 저장소에 두고, 둘 사이는 [내보내기] · [가져오기]로 옮긴다. 대시보드 웹판에는 싣지 않는다.
- * 흐름: 건 고르기 → 사실 칸(발행일까지 나온 공시와 시세) → 등급·판단 적기 → [판단 고정] → AI 판단·결과·채점 → 놓친 것
+ * 흐름: 건 고르기 → 사실 칸(발행일까지 나온 공시와 시세)과 12개 항목 점수(기준표대로 0~10점) → 판단 적기(적고 싶을 때만) → [판단 고정] → AI 판단·결과·채점 → 놓친 것
  * 고정하기 전에는 발행일 뒤의 일을 이 화면에 쓰지 않는다 — 봉해 둔 것은 시각과 지문만 보인다.
  * $, esc, fmt, toast, api, bkFind, evA, evLi, evClick을 쓴다 (PC는 app.js, 별도 사이트는 site.js).
  */
@@ -16,7 +16,7 @@
 
   const get = (path) => api(`/api/invest/${path}`);
   const post = (path, body) => api(`/api/invest/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
-  const S = { rules: null, list: null, c: null, evs: [], open: new Set(['1']), edit: '', way: 'month', found: null, arm: '', busy: false, pend: null, timer: 0, sending: null };
+  const S = { rules: null, list: null, c: null, evs: [], open: new Set(), ak: '', edit: '', way: 'month', found: null, arm: '', busy: false, pend: null, timer: 0, sending: null };
 
   /* ---------------------------------------------------------------- 글자 */
   const trim0 = (t) => t.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
@@ -38,7 +38,7 @@
   <section class="hero">
     <div class="eyebrow">메자닌 투자 · 케이스 기록</div>
     <h1>발행일에 알 수 있던 것만 보고 내린 투자 판단</h1>
-    <p>전환사채 하나를 고르면 <b>발행일까지 나온 공시</b>와 그날까지의 주가·금리로 사실 칸을 채웁니다. 등급과 판단은 직접 적습니다.
+    <p>전환사채 하나를 고르면 <b>발행일까지 나온 공시</b>와 그날까지의 주가·금리로 사실 칸을 채우고, 12개 항목을 정해 둔 <b>기준표대로 0~10점</b> 매깁니다. 판단과 확률은 적고 싶을 때만 적습니다.
       판단을 고정해야 <b>AI 판단과 실제 결과</b>가 열리고, 그때부터는 고칠 수 없습니다.</p>
     <div class="heroart" aria-hidden="true"><i class="main"></i><i class="inset"></i></div>
   </section>
@@ -57,12 +57,18 @@
   <div id="ivCase"></div>`;
 
   /* ---------------------------------------------------------------- 기준표 · 기록 목록 · 건 고르기 */
+  /** 점수 기준표 한 항목 — 잴 것마다 구간과 점수, 출처. 상한은 그 아래 */
+  const ruleRows = (i, s) => [...s.parts.map((p, n) => `<tr${n ? '' : ` id="ivR${i.no}"`}><td>${n ? '' : `<b>${esc(i.no)}. ${esc(i.name)}</b>`}</td><td data-h="잴 것">${esc(p.name)}</td>
+      <td data-h="구간">${p.say.map((t, k) => `<span class="ivband">${esc(t)}<em>${fmt(p.bands[k][2])}</em></span>`).join('')}</td><td data-h="출처"><small>${esc(p.src)}</small></td></tr>`),
+    ...s.caps.map((k) => `<tr class="ivcap"><td></td><td data-h="상한">상한 — ${esc(k.label)}</td><td data-h="구간"><span class="ivband">최대<em>${fmt(k.max)}</em></span></td><td data-h="출처"><small>${esc(k.src)}</small></td></tr>`)].join('');
   function rulesDraw() {
-    const R = S.rules;
+    const R = S.rules, A = R.auto;
     $('#ivRulesBody').innerHTML = `<p class="lsrules-say">${esc(R.note)}</p><div class="scroll"><table class="lsrule"><tr class="h"><th>묶음</th><th>항목</th><th>보는 것</th></tr>${R.items.map((i, n) => {
       const first = !n || R.items[n - 1].group !== i.group;
-      return `<tr><td>${first ? `<b>${esc(i.group)}. ${esc(R.groups[i.group])}</b>` : ''}</td><td data-h="항목">${esc(i.no)}. ${esc(i.name)}${R.gate.includes(i.no) ? ' <small>나쁨이면 ‘안 넣는다’에서 시작</small>' : ''}</td><td data-h="보는 것">${esc(i.what)}</td></tr>`;
-    }).join('')}</table></div><ul class="kfhow">${R.how.map(([t, x]) => `<li><b>${esc(t)}</b> — ${esc(x)}</li>`).join('')}</ul>
+      return `<tr><td>${first ? `<b>${esc(i.group)}. ${esc(R.groups[i.group])}</b>` : ''}</td><td data-h="항목">${esc(i.no)}. ${esc(i.name)}${A.gate.includes(i.no) ? ` <small>${fmt(A.gate_low)}점 미만이면 ‘안 넣는다’에서 시작</small>` : ''}</td><td data-h="보는 것">${esc(i.what)}</td></tr>`;
+    }).join('')}</table></div>
+      <div class="ivh" id="ivRuleT">점수 기준표 <small>${fmt(A.ver)}판 · 잰 값이 위에서부터 처음 맞는 구간의 점수를 받습니다 · 항목 점수는 잰 것들의 평균</small></div>
+      <div class="scroll"><table class="lsrule ivrule"><tr class="h"><th>항목</th><th>잴 것</th><th>구간과 점수</th><th>출처</th></tr>${R.items.map((i) => ruleRows(i, A.items[i.no])).join('')}</table></div><ul class="kfhow">${R.how.map(([t, x]) => `<li><b>${esc(t)}</b> — ${esc(x)}</li>`).join('')}</ul>
       <p class="lsrules-say">참고한 기사: ${R.src.map((x) => `<a class="link" target="_blank" rel="noopener" href="${esc(x.url)}">${esc(x.t)} ↗</a>`).join(' ')}</p>`;
   }
   const b2 = (v) => (v == null ? '—' : num(v, 2));
@@ -70,7 +76,7 @@
     const o = S.list, s = o.sum, row = (r, k) => (r.score || []).find((x) => x.key === k);
     $('#ivList').innerHTML = (o.list.length ? `<div class="scroll"><table class="bktable ivlist"><tr><th class="l">회사 · 회차</th><th>발행일</th><th class="l">상태</th><th class="l">내 판단</th><th title="(확률 − 결과)², 0에 가까울수록 맞힌 것">전환가 넘음 점수</th><th title="(확률 − 결과)², 0에 가까울수록 맞힌 것">못 돌려받음 점수</th><th></th></tr>
       ${o.list.map((r) => `<tr${S.c && S.c.id === r.id ? ' class="on"' : ''}><td class="l"><b>${esc(r.name)}</b><small>제${esc(r.tm)}회 ${esc(KIND[r.kind] || r.kind)} · ${esc(r.id)}</small></td><td>${esc(r.issue)}</td>
-        <td class="l">${r.locked ? `<span class="bkpill good">고정</span><small>${esc(at(r.locked))}</small>` : `<span class="bkpill warn">적는 중</span><small>빈칸 ${fmt(r.left)}개</small>`}</td><td class="l">${esc(r.decide || '—')}</td>
+        <td class="l">${r.locked ? `<span class="bkpill good">고정</span><small>${esc(at(r.locked))}</small>` : `<span class="bkpill warn">적는 중</span>${r.left ? `<small>빈칸 ${fmt(r.left)}개</small>` : ''}`}</td><td class="l">${esc(r.decide || '—')}</td>
         <td>${b2((row(r, 'p_up') || {}).b_mine)}</td><td>${b2((row(r, 'p_loss') || {}).b_mine)}</td><td><button class="mini" data-open="${esc(r.id)}">열기</button></td></tr>`).join('')}</table></div>`
       : '<p class="kfsay">아직 기록이 없습니다. 아래 ‘전환사채 고르기’에서 시작합니다.</p>')
       + (s.mine.n ? `<p class="note">채점된 예측 ${fmt(s.mine.n)}개의 평균 — 내 예측 ${b2(s.mine.avg)}${s.ai.n ? ` · AI ${b2(s.ai.avg)} (${fmt(s.ai.n)}개)` : ''}${s.base.n ? ` · 단순 예측 ${b2(s.base.avg)} (${fmt(s.base.n)}개)` : ''}. 0에 가까울수록 맞힌 것이고, 늘 50%라고 적으면 0.25입니다.</p>` : '')
@@ -117,7 +123,7 @@
   function put(part) {
     if (locked()) return;
     const p = S.pend || (S.pend = {});
-    Object.entries(part).forEach(([k, v]) => { p[k] = k === 'grade' || k === 'why' || k === 'promise' ? { ...(p[k] || {}), ...v } : v; });
+    Object.entries(part).forEach(([k, v]) => { p[k] = k === 'why' || k === 'promise' ? { ...(p[k] || {}), ...v } : v; });
     clearTimeout(S.timer); S.timer = setTimeout(flush, 500);
     const el = $('#ivSaved'); if (el) el.textContent = '저장하는 중…';
   }
@@ -150,17 +156,39 @@
   }
   const facts = (no, rows) => (rows.length ? `<table class="ivfact">${rows.map((r) => factRow(no, r)).join('')}</table>` : '<p class="note">자동으로 채운 것이 없습니다.</p>');
   const miss = (xs) => ((xs || []).length ? `<ul class="ivmiss">${xs.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : '');
-  const GC = { 좋음: 'good', 보통: 'line0', 나쁨: 'bad', '확인 못 함': 'warn' };
-  const pill = (g) => `<span class="bkpill ${g ? GC[g] : 'ivnone'}">${esc(g || '등급 없음')}</span>`;
+  /* ---------------------------------------------------------------- 점수 — 기준표대로 매긴 0~10점 (invest.auto_score) */
+  const one = (v) => (v == null ? '—' : v.toFixed(1));
+  const iname = (n) => `${n}. ${esc(S.rules.items.find((i) => i.no === n).name)}`;
+  /** 접힌 줄의 막대 — 관문 항목이 기준 미만이면 빨강. 기준표가 바뀐 뒤면 새 판 점수를 옆에 작게 */
+  function bar(no) {
+    const A = S.c.auto, x = A.items[no], N = S.c.auto_now, nw = N && N.items[no];
+    const now = nw && nw.score !== x.score ? `<small class="ivnew" title="기준표 ${fmt(N.ver)}판으로 매기면">새 판 ${nw.score == null ? '확인 못 함' : one(nw.score)}</small>` : '';
+    if (x.score == null) return `<span class="bkpill warn" title="${esc(x.why || '')}">확인 못 함</span>${now}`;
+    const red = S.rules.auto.gate.includes(no) && x.score < S.rules.auto.gate_low;
+    return `<span class="ivbar${red ? ' bad' : ''}" aria-hidden="true"><i style="width:${x.score * 10}%"></i></span><b class="ivsc">${one(x.score)}</b>${x.cap ? '<small class="ivcapd">상한</small>' : ''}${now}`;
+  }
+  /** 펼친 항목의 점수 내역 — 잰 값 → 구간 → 점수, 평균하는 셈, 상한 */
+  function autoT(no) {
+    const x = S.c.auto.items[no], got = x.parts.filter((p) => p.pt != null);
+    const val = (p) => (p.pt != null ? `<span class="v">${esc(p.show == null ? String(p.v) : p.show)}</span>${evb(p.ev, p.name)}${p.note ? `<small>${esc(p.note)}</small>` : ''}`
+      : `<span class="${p.na ? 'muted' : 'warnc'}">${p.na ? '해당 없음' : '확인 못 함'}</span>${p.why ? `<small>${esc(p.why)}</small>` : ''}`);
+    const rows = x.parts.map((p) => `<tr${p.pt == null ? ' class="off"' : ''}><td class="k">${esc(p.name)}</td><td>${val(p)}</td><td class="b">${p.band ? esc(p.band) : '—'}</td><td class="n">${p.pt != null ? fmt(p.pt) : p.na ? '세지 않음' : '—'}</td></tr>`).join('');
+    const sum = got.reduce((a, p) => a + p.pt, 0);
+    const how = got.length ? `(${got.map((p) => fmt(p.pt)).join(' + ')}) ÷ ${fmt(got.length)} = ${num(sum / got.length, 2)}` : '';
+    const caps = x.caps.filter((k) => !k.na).map((k) => `<li>${esc(k.label)} → 최대 ${fmt(k.max)}점: ${k.hit == null ? `확인 못 함${k.why ? ` — ${esc(k.why)}` : ''}` : k.hit ? `<b class="warnc">걸림</b>${k.show ? ` (${esc(k.show)})` : ''}` : '걸리지 않음'}</li>`).join('');
+    const end = x.score == null ? `<p class="kfsay"><b>확인 못 함</b> — ${esc(x.why || '')}</p>`
+      : `<p class="kfsay">항목 점수 <b>${one(x.score)}</b> <span class="muted">잰 것 ${fmt(x.seen)}/${fmt(x.need)}개 평균 ${how}${x.cap ? ` → 상한 ‘${esc(x.cap.label)}’에 걸려 ${fmt(x.cap.max)}점` : ''}</span></p>`;
+    return `<table class="ivscore"><tr class="h"><th>잴 것</th><th>잰 값</th><th>구간</th><th class="n">점수</th></tr>${rows}</table>${caps ? `<ul class="ivcaps">${caps}</ul>` : ''}${end}
+      <button class="mini" data-rule="${no}">이 항목 기준표</button>`;
+  }
 
   function items() {
-    const { groups, items: all, grades } = S.rules, m = S.c.mine;
+    const { groups, items: all } = S.rules, m = S.c.mine;
     return Object.entries(groups).map(([g, name]) => `<div class="ivgrp">${esc(g)}. ${esc(name)}</div>${all.filter((i) => i.group === g).map((i) => {
-      const f = S.c.facts[i.no] || { rows: [], miss: [] };
-      return `<details class="ivitem" id="ivI${i.no}" data-no="${i.no}"${S.open.has(i.no) ? ' open' : ''}><summary><span class="no">${i.no}</span><b>${esc(i.name)}</b><span class="q">${esc(i.what)}</span><span class="g" data-pill="${i.no}">${pill((m.grade || {})[i.no])}</span></summary>
-        <div class="ivbody"><div class="ivleft">${miss(f.miss)}${facts(i.no, f.rows)}</div>
-        <div class="ivmine"><div class="chips">${grades.map((x) => `<button class="chip${(m.grade || {})[i.no] === x ? ' on' : ''}" data-grade="${esc(x)}" data-no="${i.no}"${dis()}>${esc(x)}</button>`).join('')}</div>
-          <label>그렇게 본 까닭<textarea data-why="${i.no}" rows="4" maxlength="600"${dis()}>${esc((m.why || {})[i.no] || '')}</textarea></label></div></div></details>`;
+      const f = S.c.facts[i.no] || { rows: [], miss: [] }, memo = (m.why || {})[i.no];
+      return `<details class="ivitem" id="ivI${i.no}" data-no="${i.no}"${S.open.has(i.no) ? ' open' : ''}><summary><span class="no">${i.no}</span><b>${esc(i.name)}</b><span class="q">${esc(i.what)}</span><span class="g" data-sc="${i.no}">${bar(i.no)}</span></summary>
+        <div class="ivbody"><div id="ivP${i.no}">${autoT(i.no)}</div>
+          <div class="ivh">공시에서 옮긴 사실</div>${miss(f.miss)}${facts(i.no, f.rows)}${memo ? `<p class="note">예전에 적어 둔 메모: ${esc(memo)}</p>` : ''}</div></details>`;
     }).join('')}`).join('');
   }
 
@@ -237,29 +265,31 @@
         <td class="l"><select data-prom="${esc(r.id)}" aria-label="내 표시"${dis()}><option value="">그대로</option>${S.rules.marks.map((x) => `<option${m[r.id] === x ? ' selected' : ''}>${x}</option>`).join('')}</select></td></tr>`).join('')}</table></div>` : ''}`;
   }
   function judge() {
-    const m = S.c.mine, two = m.two || [], R = S.rules, opt = (v) => `<option value="">고르기</option>${R.items.map((i) => `<option value="${i.no}"${v === i.no ? ' selected' : ''}>${i.no}. ${esc(i.name)}</option>`).join('')}`;
+    const m = S.c.mine, R = S.rules;
     const p = (k, t, s) => `<label>${t}<span><input data-p="${k}" inputmode="decimal" value="${m[k] == null ? '' : esc(num(m[k], 1))}"${dis()}><em>%</em></span><small>${s}</small></label>`;
-    return `<div id="ivGate"></div><div class="ivh">이 건의 승패를 가를 2개</div>
-      ${[0, 1].map((n) => `<div class="ivtwoq"><select data-two="${n}" aria-label="승패를 가를 항목 ${n + 1}"${dis()}>${opt((two[n] || {}).no)}</select><input data-twowhy="${n}" value="${esc((two[n] || {}).why || '')}" placeholder="왜 이것이 가르나" maxlength="600"${dis()}></div>`).join('')}
-      <div class="ivh">판단</div><div class="chips">${R.decide.map((x) => `<button class="chip${m.decide === x ? ' on' : ''}" data-decide="${esc(x)}"${dis()}>${esc(x)}</button>`).join('')}</div>
+    return `<div id="ivGate"></div><div class="ivh">점수가 가장 낮은 두 항목 <small>기준표대로 매긴 점수에서 저절로 고릅니다</small></div><div class="ivlow" id="ivLow"></div>
+      <div class="ivh">판단 <small>적고 싶을 때만 — 비워 둬도 고정할 수 있습니다</small></div><div class="chips">${R.decide.map((x) => `<button class="chip${m.decide === x ? ' on' : ''}" data-decide="${esc(x)}"${dis()}>${esc(x)}</button>`).join('')}</div>
       <label class="ivtext${m.decide === R.decide[2] ? '' : ' hidden'}" id="ivTerms">어떤 조건이면 넣나<textarea data-text="terms" rows="2" maxlength="2000"${dis()}>${esc(m.terms || '')}</textarea></label>
       <div class="ivps">${p('p_up', '전환가를 한 번이라도 넘을 확률', '전환할 수 있는 동안 종가가 그날의 전환가를 하루라도 넘을 확률')}${p('p_loss', '돌려받지 못할 확률', '원금이나 이자를 제때 받지 못할 확률')}</div>
       <label class="ivtext">내가 틀린다면 이유는<textarea data-text="wrong" rows="3" maxlength="2000"${dis()}>${esc(m.wrong || '')}</textarea></label>
       <div id="ivLockBox"></div>`;
   }
-  /** 적는 동안 바뀌는 곳만 — 빈칸, 등급 표시, 약속 비율, 고정 단추 */
+  /** 적는 동안 바뀌는 곳만 — 점수(약속 표시로 7번이 바뀐다), 가장 낮은 두 항목, 빈칸, 약속 비율, 고정 단추 */
   function side() {
-    const c = S.c, m = c.mine, R = S.rules;
-    R.items.forEach((i) => { const el = box.querySelector(`[data-pill="${i.no}"]`); if (el) el.innerHTML = pill((m.grade || {})[i.no]); });
-    const bad = R.gate.filter((n) => (m.grade || {})[n] === '나쁨');
-    $('#ivGate').innerHTML = bad.length ? `<div class="alert warn">나쁨으로 본 항목: ${bad.map((n) => `${n}. ${esc(R.items.find((i) => i.no === n).name)}`).join(' · ')}. ‘안 넣는다’에서 시작해, 그래도 넣을 까닭이 있으면 적습니다.</div>` : '';
+    const c = S.c, m = c.mine, R = S.rules, A = c.auto, key = JSON.stringify([A, c.auto_now]);
+    if (key !== S.ak) {
+      S.ak = key;
+      R.items.forEach((i) => { const el = box.querySelector(`[data-sc="${i.no}"]`); if (el) el.innerHTML = bar(i.no); const t = $(`#ivP${i.no}`); if (t) t.innerHTML = autoT(i.no); });
+    }
+    $('#ivGate').innerHTML = A.gate.length ? `<div class="alert warn">관문 항목 가운데 ${fmt(R.auto.gate_low)}점 미만: ${A.gate.map((n) => `${iname(n)} ${one(A.items[n].score)}점`).join(' · ')}. ‘안 넣는다’에서 시작해, 그래도 넣을 까닭이 있으면 적습니다.</div>` : '';
+    $('#ivLow').innerHTML = A.low.length ? A.low.map((n) => `<button class="mini" data-goto="${n}">${iname(n)} <b>${one(A.items[n].score)}</b></button>`).join('') : '<span class="muted">점수를 낸 항목이 없습니다.</span>';
     $('#ivRatio').innerHTML = ratioSay();
     $('#ivTerms').classList.toggle('hidden', m.decide !== R.decide[2]);
     $('#ivSaved').textContent = c.locked ? '' : c.saved ? `${at(c.saved)} 저장함` : '';
     const left = c.unfilled.length;
-    $('#ivLockBox').innerHTML = c.locked ? `<div class="ivlocked"><b>${esc(at(c.locked.at))}에 고정한 판단입니다.</b> 지문 ${esc(c.locked.hash)}${c.tampered ? ' <span class="bkpill bad">지문이 다릅니다 — 고정한 뒤 파일이 바뀌었습니다</span>' : ' — 적은 글과 사실 칸이 그때 그대로입니다.'}</div>`
-      : `${left ? `<div class="ivleft2"><b>빈칸 ${fmt(left)}개</b>${c.unfilled.map((x) => { const n = (/^(\d+)\. /.exec(x) || [])[1]; return n ? `<button class="mini" data-goto="${n}">${esc(x)}</button>` : `<span>${esc(x)}</span>`; }).join('')}</div>` : ''}
-        <div class="scbar"><button id="ivLock" class="primary alt"${left ? ' disabled' : ''}>${S.arm === 'lock' ? '한 번 더 누르면 고정합니다' : '판단 고정'}</button><span class="muted">${S.arm === 'lock' ? '고정하면 이 기록은 고치거나 뺄 수 없습니다.' : '고정한 뒤에 AI 판단과 결과가 열립니다.'}</span></div>`;
+    $('#ivLockBox').innerHTML = c.locked ? `<div class="ivlocked"><b>${esc(at(c.locked.at))}에 고정한 판단입니다.</b> 지문 ${esc(c.locked.hash)}${c.tampered ? ' <span class="bkpill bad">지문이 다릅니다 — 고정한 뒤 파일이 바뀌었습니다</span>' : ` — 적은 글과 사실 칸${A.frozen ? `, 기준표 ${fmt(A.ver)}판 점수` : ''}가 그때 그대로입니다.`}</div>`
+      : `${left ? `<div class="ivleft2"><b>빈칸 ${fmt(left)}개</b>${c.unfilled.map((x) => `<span>${esc(x)}</span>`).join('')}</div>` : ''}
+        <div class="scbar"><button id="ivLock" class="primary alt"${left ? ' disabled' : ''}>${S.arm === 'lock' ? '한 번 더 누르면 고정합니다' : '판단 고정'}</button><span class="muted">${S.arm === 'lock' ? '고정하면 이 기록은 고치거나 뺄 수 없습니다.' : `지금 점수(기준표 ${fmt(A.ver)}판)와 적은 것이 함께 남고, AI 판단과 결과가 열립니다.`}</span></div>`;
   }
 
   /* ---------------------------------------------------------------- 고정한 뒤 */
@@ -326,18 +356,20 @@
   function draw() {
     if (!S.c || !S.rules) return;
     S.evs = [];
-    const all = S.rules.items.every((i) => S.open.has(i.no));
+    const all = S.rules.items.every((i) => S.open.has(i.no)), A = S.c.auto, N = S.c.auto_now;
+    const say = A.frozen ? `고정할 때 매긴 점수 — 기준표 ${fmt(A.ver)}판` : locked() ? `점수가 없던 때 고정한 기록 — 지금 기준표 ${fmt(A.ver)}판으로 매긴 점수` : `기준표 ${fmt(A.ver)}판으로 매긴 0~10점`;
+    const note = `${A.why ? `<div class="alert warn">${esc(A.why)}</div>` : ''}${N ? `<div class="alert info">기준표가 ${fmt(N.ver)}판으로 바뀌었습니다. 막대는 고정할 때의 ${fmt(A.ver)}판 점수이고, ${fmt(N.ver)}판으로 매긴 점수는 옆에 작게 적었습니다.</div>` : ''}`;
     $('#ivCase').innerHTML = `${head()}
-      <div class="card" id="ivS1"><div class="cardhead"><span class="kicker">1</span>회사 12개 항목 <span class="muted">사실은 자동, 등급은 직접. 총점은 내지 않습니다</span><button class="mini" id="ivAll">${all ? '모두 접기' : '모두 펼치기'}</button></div>${items()}</div>
+      <div class="card" id="ivS1"><div class="cardhead"><span class="kicker">1</span>회사 12개 항목 <span class="muted">${say}. 총점은 내지 않습니다</span><button class="mini" data-rule="">기준표</button><button class="mini" id="ivAll">${all ? '모두 접기' : '모두 펼치기'}</button></div><div id="ivAuto">${note}</div>${items()}</div>
       <div class="card" id="ivS2"><div class="cardhead"><span class="kicker">2</span>조건의 값</div>${value()}</div>
       <div class="card" id="ivS3"><div class="cardhead"><span class="kicker">3</span>사업별 시장 환경</div>${market()}</div>
       <div class="card" id="ivS4"><div class="cardhead"><span class="kicker">4</span>약속을 지킨 비율 <span class="muted">자금 사용 · 납입 일정 · 실적 전망 · 시설투자</span></div>${promise()}</div>
       <div class="card" id="ivS5"><div class="cardhead"><span class="kicker">5</span>내 판단</div>${judge()}</div>${locked() ? afterDraw() : ''}`;
+    S.ak = JSON.stringify([A, N]);
     side();
   }
 
   /* ---------------------------------------------------------------- 누르고 적는 것 */
-  const twoRead = () => [0, 1].map((n) => ({ no: box.querySelector(`[data-two="${n}"]`).value, why: box.querySelector(`[data-twowhy="${n}"]`).value }));
   box.addEventListener('toggle', (e) => {
     const no = e.target.dataset && e.target.dataset.no;
     if (no) { if (e.target.open) S.open.add(no); else S.open.delete(no); }
@@ -345,9 +377,7 @@
   box.addEventListener('input', (e) => {
     const t = e.target, d = t.dataset;
     if (!S.c || locked()) return;
-    if (d.why) put({ why: { [d.why]: t.value } });
-    else if (d.text) put({ [d.text]: t.value });
-    else if (d.two != null || d.twowhy != null) put({ two: twoRead() });
+    if (d.text) put({ [d.text]: t.value });
     else if (d.p) {
       const v = t.value.trim().replace('%', ''), bad = v !== '' && !(+v >= 0 && +v <= 100);
       t.classList.toggle('bad', bad);
@@ -426,11 +456,9 @@
     else if (d.nav) $(`#${d.nav}`).scrollIntoView({ block: 'start', behavior: 'smooth' });
     else if (d.goto) { S.open.add(d.goto); const el = $(`#ivI${d.goto}`); el.open = true; el.scrollIntoView({ block: 'center' }); }
     else if (b.id === 'ivAll') { const all = S.rules.items.every((i) => S.open.has(i.no)); S.open = new Set(all ? [] : S.rules.items.map((i) => i.no)); box.querySelectorAll('.ivitem').forEach((x) => { x.open = !all; }); b.textContent = all ? '모두 펼치기' : '모두 접기'; }
-    else if (d.grade) {
-      const now = { ...(c.mine.grade || {}), ...((S.pend || {}).grade || {}) }[d.no], v = now === d.grade ? '' : d.grade;
-      b.parentNode.querySelectorAll('.chip').forEach((x) => x.classList.toggle('on', x.dataset.grade === v));
-      box.querySelector(`[data-pill="${d.no}"]`).innerHTML = pill(v);
-      put({ grade: { [d.no]: v } });
+    else if (d.rule != null) {
+      const r = $('#ivRules'), t = $(d.rule ? `#ivR${d.rule}` : '#ivRuleT');
+      r.open = true; (t || r).scrollIntoView({ block: 'start', behavior: 'smooth' });
     } else if (d.decide) {
       const now = S.pend && 'decide' in S.pend ? S.pend.decide : c.mine.decide, v = now === d.decide ? '' : d.decide;
       b.parentNode.querySelectorAll('.chip').forEach((x) => x.classList.toggle('on', x.dataset.decide === v));
