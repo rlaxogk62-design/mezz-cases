@@ -1,21 +1,23 @@
-"""㉙ 투자 케이스 — 발행일에 알 수 있던 공시만으로 사실을 모으고, 판단을 적어 고정한 뒤 결과와 맞춰 본다 (PC 대시보드 · 별도 사이트).
+"""㉙ 투자 케이스 — 발행일에 알 수 있던 공시만으로 규칙이 판단하고, 그 뒤 실제 결과와 맞춰 채점한다 (PC 대시보드 · 별도 사이트).
 
-순서: 회차 고르기 → 사실 모으기 · 12개 항목 점수(자동, 기준표대로 0~10점) → 판단 · 확률 적기(적고 싶을 때만) → 고정(점수와 시각이 남고 프로그램이 고치기를 거절)
-      → AI 판단 · 결과 · 채점 열림 → 놓친 것
+순서: 달 고르기 → [돌리기] → 그 달 전환사채 발행결정을 접수 순서대로, 건마다
+      발행일까지의 공시로 사실 모으기 → 12개 항목 점수(기준표대로 0~10점) → 판단 규칙(JUDGES) → 판단 저장(규칙 판 · 시각 · 지문)
+      → 판단을 모두 저장한 뒤에 발행 뒤 결과 가져오기(좋음 · 본전 · 나쁨 · 아직 모름) → 성적표(판단 × 결과)
+- 사람도 AI도 판단하지 않는다. 판단은 파이썬 규칙이 내리고, 규칙의 숫자는 판 번호와 함께 결과를 보기 전에 정해 둔다.
 - 사실은 모두 dart.asof(발행일) 안에서 모은다. 발행일 뒤에 접수된 공시가 근거로 섞이면 저장하지 않는다.
-- ④~⑦의 판정(빨강·노랑)은 가져오지 않는다. 원문에 적힌 글과 숫자, 그 자리만 옮긴다.
-- 등급이 없는 회사의 할인율을 지어내지 않는다. 계산값이 발행가와 같아지는 '본전 할인율'을 구해 실제 차입이자율 옆에 놓는다.
-- AI 판단과 결과는 봉해 둔다. 고정하기 전에는 봉한 시각과 지문만 보인다.
+- ④~⑦의 판정(빨강·노랑)은 가져오지 않는다. 원문에 적힌 글과 숫자, 그 자리만 옮긴다. 못 읽은 값은 0이나 기본값으로 메우지 않는다.
+- 결과를 본 뒤에 내린 판단(규칙 판을 올려 다시 판단한 것 포함)과 저장 뒤 바뀐 판단은 성적표에서 뺀다.
 기록은 사례마다 파일 하나 — PC 대시보드는 data/invest 폴더, 별도 사이트(build_web.py --site=invest)는 그 브라우저의 저장소(IndexedDB)에
-같은 꼴로 둔다. 둘 사이는 내보내기 · 가져오기로 옮긴다. 대시보드 웹판(cb-review)에는 이 파일도 화면도 싣지 않는다.
+같은 꼴로 둔다. 달마다 돌린 자취(건너뜀 · 오류 포함)는 data/invest/runs. 둘 사이는 내보내기 · 가져오기로 옮긴다.
+대시보드 웹판(cb-review)에는 이 파일도 화면도 싣지 않는다.
 """
-import base64
 import copy
 import datetime as dt
 import hashlib
 import html
 import json
 import re
+import threading
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from urllib.parse import quote
@@ -54,13 +56,10 @@ ITEMS = [
     ("12", "D", "기존 메자닌 물량", "먼저 나간 전환사채가 주식으로 바뀌면 얼마나 쏟아지나"),
 ]
 NAME = {n: t for n, _, t, _ in ITEMS}
-GRADES = ("좋음", "보통", "나쁨", "확인 못 함")
-DECIDE = ("넣는다", "안 넣는다", "조건을 바꾸면 넣는다")
 GATE = ("1", "2", "6")
-MARKS = ("지킴", "어김", "모름")
-BASE_UP = 71.6
-P_UP = "전환가를 한 번이라도 넘을 확률"
-P_LOSS = "돌려받지 못할 확률"
+DECIDE = ("넣는다", "안 넣는다", "판단 못 함")
+VERDICT = ("좋음", "본전", "나쁨", "아직 모름")
+RUN = {"pc": 20, "web": 5}
 _KST = dt.timezone(dt.timedelta(hours=9))
 _sq = O._sq
 
@@ -209,7 +208,8 @@ def _read(path, empty=None):
 
 
 def _write(path, d):
-    HOME.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _META.pop(path.stem, None)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
@@ -220,10 +220,6 @@ def load(cid):
     if d is None:
         raise ValueError("그 번호의 기록이 없습니다.")
     return d
-
-
-def _dropped():
-    return _read(HOME / "dropped.json", [])
 
 
 def _ids():
@@ -249,91 +245,15 @@ def guard(d, issue):
 
 
 def create(case):
-    """새 기록 → 번호. 같은 회차가 있으면 그 번호를 돌려준다."""
+    """새 기록 → 번호. 같은 회차(회사 · 종류 · 회차)가 있으면 그 번호를 돌려준다. 판단 · 결과는 여기서 넣지 않는다."""
     guard(case, case["deal"]["issue"])
     for cid in _ids():
-        if _key(load(cid)) == _key(case):
+        if _meta(cid)["key"] == _key(case):
             return cid
-    gone = next((g for g in _dropped() if (g["code"], g["kind"], str(g["tm"])) == _key(case)), None)
-    if gone:
-        raise ValueError(f"{gone['at'][:10]}에 뺀 회차입니다 (까닭: {gone['why']}).")
-    n = max([int(i[1:]) for i in _ids() + [g["id"] for g in _dropped()]] + [0]) + 1
+    n = max([int(i[1:]) for i in _ids()] + [0]) + 1
     cid = f"c{n:03d}"
-    _write(_file(cid), {"id": cid, "made": _now(), **case, "checked": case.get("checked") or {}, "mine": {}, "locked": None, "after": {}})
+    _write(_file(cid), {"id": cid, "made": _now(), **{k: v for k, v in case.items() if k not in ("judged", "result", "result_err", "seen")}})
     return cid
-
-
-_TEXT = {"cond_why", "growth", "terms", "wrong"}
-
-
-def _clean_mine(new):
-    """화면에서 온 칸만, 정해진 값만 받는다."""
-    out = {}
-    for k, v in (new or {}).items():
-        if k == "grade":
-            if any(n not in NAME or (g and g not in GRADES) for n, g in v.items()):
-                raise ValueError("등급은 좋음 · 보통 · 나쁨 · 확인 못 함 가운데 하나입니다.")
-            out[k] = {n: g for n, g in v.items() if g}
-        elif k == "why":
-            out[k] = {n: str(t)[:600] for n, t in v.items() if n in NAME}
-        elif k == "two":
-            out[k] = [{"no": str(t.get("no") or ""), "why": str(t.get("why") or "")[:600]} for t in v[:2]]
-        elif k in ("p_up", "p_loss"):
-            if v in (None, ""):
-                out[k] = None
-                continue
-            p = float(v)
-            if not 0 <= p <= 100:
-                raise ValueError("확률은 0~100 사이의 숫자로 적어 주세요.")
-            out[k] = p
-        elif k == "decide":
-            if v and v not in DECIDE:
-                raise ValueError("판단은 넣는다 · 안 넣는다 · 조건을 바꾸면 넣는다 가운데 하나입니다.")
-            out[k] = v
-        elif k == "promise":
-            out[k] = {str(i): m for i, m in v.items() if m in MARKS}
-        elif k == "biz":
-            out[k] = [{"name": str(b.get("name") or "")[:60], "share": _numeric(b.get("share")), "code": str(b.get("code") or "")[:20], "label": str(b.get("label") or "")[:60],
-                       "chg": _numeric(b.get("chg")), "earn": bool(b.get("earn")), "move": bool(b.get("move")), "fund": bool(b.get("fund"))} for b in v[:3]]
-        elif k == "abroad":
-            out[k] = {"code": str(v.get("code") or "")[:20], "label": str(v.get("label") or "")[:60], "chg": _numeric(v.get("chg"))}
-        elif k in _TEXT:
-            out[k] = str(v or "")[:2000]
-        else:
-            raise ValueError(f"모르는 칸입니다: {k}")
-    return out
-
-
-def _numeric(v):
-    try:
-        return None if v in (None, "") else float(v)
-    except (TypeError, ValueError):
-        return None
-
-
-def _open_case(cid):
-    d = load(cid)
-    if d.get("locked"):
-        raise ValueError(f"{d['locked']['at'].replace('T', ' ')}에 판단을 고정한 기록이라 고칠 수 없습니다.")
-    return d
-
-
-def save(cid, new):
-    d = _open_case(cid)
-    for k, v in _clean_mine(new).items():
-        d["mine"][k] = {**(d["mine"].get(k) or {}), **v} if k in ("grade", "why", "promise") else v
-    d["saved"] = _now()
-    _write(_file(cid), d)
-    return d
-
-
-def unfilled(mine):
-    """고정하기 전에 맞춰야 할 것. 등급은 기준표가 매기고, 내 판단 칸은 적고 싶을 때만 적는다 —
-    다만 '조건을 바꾸면 넣는다'를 골랐으면 바꿀 조건은 적는다 (무엇을 바꾸면 넣는지 없이는 판단이 되지 않는다)."""
-    out = []
-    if mine.get("decide") == DECIDE[2] and not (mine.get("terms") or "").strip():
-        out.append("바꿀 조건")
-    return out
 
 
 def _canon(x):
@@ -345,203 +265,22 @@ def _canon(x):
     return int(x) if isinstance(x, float) and x.is_integer() else x
 
 
-def _print(d, canon=True, auto=None):
-    """고정한 내용의 지문 — 숫자 표기가 달라도(5000000000.0 · 5000000000) 같은 지문. canon=False는 2026-12-21 낮까지의 옛 방식(표기 그대로).
-    auto = 고정할 때 남긴 점수 (있으면 지문에 같이 넣는다 — 남긴 점수를 고쳐도 알아챈다)."""
-    part = [d["mine"], d["facts"], d["deal"]] + ([auto] if auto is not None else [])
-    body = json.dumps(_canon(part) if canon else part, ensure_ascii=False, sort_keys=True)
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
-
-
-def _print_ok(d):
-    """고정한 지문이 지금 내용과 맞는가 — 옛 방식으로 고정한 기록도 인정한다."""
-    a = d["locked"].get("auto")
-    return d["locked"]["hash"] in (_print(d, auto=a), _print(d, canon=False, auto=a))
-
-
-def lock(cid):
-    d = load(cid)
-    if d.get("locked"):
-        raise ValueError("이미 고정한 기록입니다.")
-    miss = unfilled(d["mine"])
-    if miss:
-        raise ValueError("아직 빈칸이 있습니다: " + " · ".join(miss))
-    auto = auto_score(d)
-    d["locked"] = {"at": _now(), "hash": _print(d, auto=auto), "auto": auto}
-    _write(_file(cid), d)
-    return d
-
-
-def mark(cid, key, state, value="", memo="", by="나"):
-    """사실 칸 하나의 원문 확인 — state: ok(맞음) · bad(다름, value에 고친 값) · ''(지움)."""
-    d = _open_case(cid)
-    if state not in ("ok", "bad", ""):
-        raise ValueError("확인 표시는 맞음 · 다름 가운데 하나입니다.")
-    if state:
-        d["checked"][str(key)[:120]] = {"s": state, "v": str(value)[:300], "memo": str(memo)[:300], "by": by, "at": _now()}
-    else:
-        d["checked"].pop(str(key)[:120], None)
-    _write(_file(cid), d)
-    return d
-
-
-def drop(cid, why):
-    d = load(cid)
-    if d.get("locked"):
-        raise ValueError("판단을 고정한 기록은 뺄 수 없습니다 — 틀린 것을 골라 지우지 않으려고 남겨 둡니다.")
-    if not (why or "").strip():
-        raise ValueError("빼는 까닭을 적어 주세요.")
-    gone = _dropped() + [{"id": cid, "name": d["corp"]["name"], "code": d["corp"]["code"], "kind": d["deal"]["kind"], "tm": d["deal"]["tm"], "issue": d["deal"]["issue"],
-                          "why": why.strip()[:200], "at": _now()}]
-    _write(HOME / "dropped.json", gone)
-    for p in (_file(cid), _seal_file(cid)):
-        p.unlink(missing_ok=True)
-
-
-def _seal_file(cid):
-    return _file(cid).with_suffix(".sealed")
-
-
-def _pack(data):
-    return base64.b64encode(json.dumps(data, ensure_ascii=False).encode("utf-8")).decode("ascii")
-
-
-def _unpack(s):
-    return json.loads(base64.b64decode(s).decode("utf-8"))
-
-
-def seal(cid, what, data):
-    """AI 판단(ai)·결과(result)를 봉해 둔다. AI 판단을 먼저, 결과를 나중에 — 결과를 보고 적은 판단이 되지 않게."""
-    d, s = load(cid), _read(_seal_file(cid), {})
-    if what not in ("ai", "result"):
-        raise ValueError("봉할 수 있는 것은 AI 판단과 결과입니다.")
-    if what == "ai" and d.get("locked"):
-        raise ValueError("판단을 고정한 뒤에는 AI 판단을 봉할 수 없습니다.")
-    if what == "ai" and "result" in s:
-        raise ValueError("결과를 모은 뒤에는 AI 판단을 봉할 수 없습니다.")
-    if what == "result" and not d.get("locked") and "ai" not in s:
-        raise ValueError("AI 판단을 먼저 봉한 뒤에 결과를 봉합니다.")
-    body = _pack(data)
-    s[what] = {"at": _now(), "hash": hashlib.sha256(body.encode("ascii")).hexdigest()[:12], "body": body}
-    _write(_seal_file(cid), s)
-
-
-def after(cid, new):
-    """고정한 뒤에 적는 칸: 놓친 것, (봉해 둔 것이 없을 때) AI 판단, 돌려받지 못했는지 직접 확인한 것."""
-    d = load(cid)
-    if not d.get("locked"):
-        raise ValueError("판단을 고정한 뒤에 적는 칸입니다.")
-    for k, v in (new or {}).items():
-        if k == "missed":
-            d["after"][k] = str(v or "")[:4000]
-        elif k == "loss":
-            d["after"][k] = v if v in (True, False) else None
-        elif k == "ai" and "ai" not in _read(_seal_file(cid), {}):
-            c = _clean_mine({q: v.get(q) for q in ("decide", "p_up", "p_loss")})
-            d["after"][k] = {**c, "why": str(v.get("why") or "")[:4000], "at": _now()}
-        else:
-            raise ValueError(f"모르는 칸입니다: {k}")
-    _write(_file(cid), d)
-    return d
-
-
-def view(cid):
-    """화면에 보낼 기록. 고정하기 전에는 봉한 것의 시각과 지문만."""
-    d, s = load(cid), _read(_seal_file(cid), {})
-    out = {**{k: v for k, v in d.items() if k not in ("terms", "loan")}, "seal": {k: {"at": v["at"], "hash": v["hash"]} for k, v in s.items()}, "open": None, "score": None, "tampered": False,
-           "ratio": promises((d.get("facts") or {}).get("promise", {}).get("rows") or [], d["mine"].get("promise") or {}), "unfilled": unfilled(d["mine"]), "auto_now": None}
-    fz = (d.get("locked") or {}).get("auto")
-    if fz:
-        out["locked"] = {k: v for k, v in d["locked"].items() if k != "auto"}
-        out["auto"] = {**fz, "frozen": True}
-        if fz.get("ver") != SCORE_VER:
-            out["auto_now"] = {**auto_score(d), "frozen": False}
-    else:
-        out["auto"] = {**auto_score(d), "frozen": False}
-    if d.get("locked"):
-        out["open"] = {k: _unpack(v["body"]) for k, v in s.items()}
-        out["tampered"] = not _print_ok(d)
-        out["score"] = score(d, out["open"])
-    return out
-
-
-def score(d, op):
-    """두 확률을 결과와 맞춰 본다 (브라이어 점수: (확률 − 결과)², 0이 만점 · 늘 50%라고 하면 0.25)."""
-    res, ai = op.get("result"), op.get("ai") or d["after"].get("ai") or {}
-    if not res:
-        return None
-    loss = d["after"].get("loss")
-    real = {"p_up": (res.get("touched") or {}).get("hit"), "p_loss": res.get("loss") if loss is None else loss}
-    return [{"key": k, "name": t, "real": real[k], "mine": d["mine"].get(k), "ai": ai.get(k), "base": base, "b_mine": brier(d["mine"].get(k), real[k]),
-             "b_ai": brier(ai.get(k), real[k]), "b_base": brier(base, real[k])} for k, t, base in (("p_up", P_UP, BASE_UP), ("p_loss", P_LOSS, None))]
-
-
-def cases():
-    rows, marks = [], {"mine": [], "ai": [], "base": []}
-    for cid in _ids():
-        v = view(cid)
-        rows.append({"id": cid, "name": v["corp"]["name"], "kind": v["deal"]["kind"], "tm": v["deal"]["tm"], "issue": v["deal"]["issue"], "locked": (v["locked"] or {}).get("at"),
-                     "left": len(v["unfilled"]), "decide": v["mine"].get("decide"), "score": v["score"]})
-        for r in v["score"] or []:
-            if r["b_mine"] is not None:
-                for k in marks:
-                    if r["b_" + k] is not None:
-                        marks[k].append(r["b_" + k])
-    return {"list": rows, "dropped": _dropped(), "sum": {k: {"n": len(b), "avg": sum(b) / len(b) if b else None} for k, b in marks.items()}}
-
-
 BUNDLE = "mezz-cases"
-_NEEDS = ("id", "corp", "deal", "facts", "mine", "checked", "locked", "after")
+_LEGACY = ("mine", "checked", "locked", "after")
 
 
 def export_all():
-    """모든 기록 · 봉해 둔 것 · 뺀 기록을 파일 하나로. 봉해 둔 것은 봉한 그대로 싣는다 (파일을 열어도 글이 바로 보이지 않게)."""
-    ids = _ids()
-    return {"kind": BUNDLE, "ver": 1, "at": _now(), "cases": [load(c) for c in ids],
-            "sealed": {c: s for c in ids if (s := _read(_seal_file(c)))}, "dropped": _dropped()}
-
-
-def _touched(d):
-    """마지막으로 고친 때 — 만든 때 · 적은 칸 저장 · 원문 확인 표시 · 고정 가운데 가장 늦은 것."""
-    marks = [v.get("at") or "" for v in (d.get("checked") or {}).values() if isinstance(v, dict)]
-    return max([d.get("made") or "", d.get("saved") or "", (d.get("locked") or {}).get("at") or ""] + marks)
-
-
-def _same(a, b, but=("id",)):
-    """번호(와 but에 든 칸)를 빼고 같은 기록인가 — 숫자 표기 차이는 보지 않는다."""
-    body = lambda d: json.dumps(_canon({k: v for k, v in d.items() if k not in but}), ensure_ascii=False, sort_keys=True)
-    return body(a) == body(b)
-
-
-def _seal_ok(s):
-    """봉해 둔 것이 봉한 그대로인가 — 지문 = 봉한 글의 sha256 앞 12자리."""
-    return isinstance(s, dict) and set(s) <= {"ai", "result"} and all(
-        isinstance(v, dict) and isinstance(v.get("body"), str) and isinstance(v.get("at"), str)
-        and v.get("hash") == hashlib.sha256(v["body"].encode("ascii", "replace")).hexdigest()[:12] for v in s.values())
-
-
-def _merge_seals(mine, theirs):
-    """두 곳의 봉해 둔 것을 합친다. 같은 것이 둘이면 먼저 봉한 쪽."""
-    out = dict(mine)
-    for k, v in theirs.items():
-        if k not in out or v["at"] < out[k]["at"]:
-            out[k] = v
-    return out
-
-
-def _late_ai(seals, locked):
-    """고정한 뒤에 봉한 AI 판단은 쓰지 않는다 (AI 판단은 내 판단을 고정하기 전에 봉해 둔 것만 '먼저 적은 판단'이다)."""
-    if locked and "ai" in seals and seals["ai"]["at"] > locked["at"]:
-        return {k: v for k, v in seals.items() if k != "ai"}
-    return seals
+    """모든 기록과 달마다 돌린 자취(건너뜀 · 오류 포함)를 파일 하나로 (2판)."""
+    return {"kind": BUNDLE, "ver": 2, "at": _now(), "cases": [{k: v for k, v in load(c).items() if k not in _LEGACY} for c in _ids()],
+            "runs": {r["ym"]: r for r in _runs()}}
 
 
 def _fits(d):
-    """가져온 기록의 꼴 — 번호 · 회사 · 회차 · 칸이 다 있는가."""
+    """가져온 기록의 꼴 — 번호 · 회사 · 회차 · 발행일이 다 있는가."""
     try:
         _file(d["id"])
-        return all(k in d for k in _NEEDS) and all(isinstance(d[k], dict) for k in ("corp", "deal", "facts", "mine", "checked", "after")) \
-            and bool(_key(d)[0]) and bool(d["deal"].get("issue")) and (d["locked"] is None or isinstance(d["locked"], dict) and bool(d["locked"].get("hash")))
+        return isinstance(d["corp"], dict) and isinstance(d["deal"], dict) and bool(_key(d)[0]) and bool(d["deal"].get("issue")) \
+            and all(isinstance(d.get(k) or {}, dict) for k in ("facts", "judged", "result", "seen"))
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
@@ -552,162 +291,158 @@ def _skip(out, d, why):
     out["skipped"].append({"id": str(d.get("id") or "")[:20], "name": str(g(d.get("corp"), "name") or "")[:60], "tm": str(g(d.get("deal"), "tm") or "")[:10], "why": why})
 
 
-def _moved(out, d, cid):
-    """고정한 뒤 바뀐 기록이면 알린다 (들이기는 한다 — 화면에도 지문이 다르다고 뜬다)."""
-    if d.get("locked") and not _print_ok(d):
-        out["warn"].append(f"{cid} {d['corp'].get('name') or ''} 제{d['deal'].get('tm')}회 — 판단을 고정한 뒤 바뀐 기록입니다 (지문이 다름).")
-
-
-def import_all(b):
-    """내보낸 파일을 더한다 → {added, replaced, same, skipped: [{id, name, tm, why}], warn}.
-
-    같은 회차(회사 · 종류 · 회차)끼리 맞춘다. 고정한 기록은 바꾸지 않고, 고정하지 않은 기록은 고정한 쪽이나 나중에 고친 쪽으로 바꾼다.
-    번호가 겹치는데 다른 회차면 새 번호를 준다 (뺀 번호도 다시 쓰지 않는다). 이 기기에서 뺀 회차는 다시 들이지 않는다.
-    발행일 뒤 공시가 근거로 섞인 기록과 봉인이 깨진 기록은 들이지 않는다."""
-    if not isinstance(b, dict) or b.get("kind") != BUNDLE:
-        raise ValueError("투자 케이스에서 내보낸 파일이 아닙니다.")
-    if b.get("ver") != 1:
-        raise ValueError("이 프로그램이 읽지 못하는 판의 파일입니다 — 사이트나 대시보드를 새로 받아 주세요.")
-    out = {"added": [], "replaced": [], "same": [], "skipped": [], "warn": []}
-    have = {_key(load(c)): c for c in _ids()}
-    gone = {(g["code"], g["kind"], str(g["tm"])) for g in _dropped()}
+def _from_v1(b):
+    """1판 파일(사람 칸 · 봉인을 쓰던 때) → 기록. 결과를 봉해 둔 기록은 그때 결과를 본 것으로 남긴다 — 그 뒤에 내린 판단은 성적표에서 빠진다."""
     sealed = b.get("sealed") if isinstance(b.get("sealed"), dict) else {}
-    news = []
+    out = []
     for d in b.get("cases") if isinstance(b.get("cases"), list) else []:
-        if not _fits(d):
-            _skip(out, d, "기록 형식이 맞지 않음")
+        if not isinstance(d, dict):
             continue
-        try:
-            guard({k: v for k, v in d.items() if k != "after"}, d["deal"]["issue"])
-        except ValueError as ex:
-            _skip(out, d, str(ex))
-            continue
-        s = sealed.get(d["id"]) or {}
-        if not _seal_ok(s):
-            _skip(out, d, "봉해 둔 것의 지문이 맞지 않음")
-            continue
-        k = _key(d)
-        if k in gone:
-            _skip(out, d, "이 기기에서 뺀 회차")
-            continue
-        cid = have.get(k)
-        if cid is None:
-            news.append(("case", d, s))
-            continue
-        here, seal_here = load(cid), _read(_seal_file(cid), {})
-        if here.get("locked"):
-            if not d.get("locked") or not _same(here, d, ("id", "after")):
-                _skip(out, d, "이 기기에서 판단을 고정한 기록")
-                continue
-            both = _late_ai(_merge_seals(seal_here, s), here["locked"])
-            mine_after = here.get("after") or {}
-            after = {**{k: v for k, v in (d.get("after") or {}).items() if not ("ai" in both and k == "ai")},
-                     **{k: v for k, v in mine_after.items() if v not in (None, "")}}
-            if _canon(after) == _canon(mine_after) and both == seal_here:
-                out["same"].append(cid)
-                continue
-            _write(_file(cid), {**here, "after": after})
-            if both:
-                _write(_seal_file(cid), both)
-            out["replaced"].append(cid)
-            continue
-        if _same(here, d):
-            both = _merge_seals(seal_here, s)
-            if both != seal_here:
-                _write(_seal_file(cid), both)
-                out["replaced"].append(cid)
-            else:
-                out["same"].append(cid)
-            continue
-        if not d.get("locked") and _touched(d) <= _touched(here):
-            _skip(out, d, "이 기기의 기록이 더 나중에 고친 것")
-            continue
-        both = _late_ai(_merge_seals(seal_here, s), d.get("locked"))
-        _write(_file(cid), {**d, "id": cid})
-        if both:
-            _write(_seal_file(cid), both)
-        _moved(out, d, cid)
-        out["replaced"].append(cid)
-    keys = set(have) | {_key(d) for _, d, _ in news}
-    for g in b.get("dropped") if isinstance(b.get("dropped"), list) else []:
-        try:
-            gk = (str(g["code"]), str(g["kind"]), str(g["tm"]))
-            _file(g["id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if gk in gone:
-            continue
-        if gk in keys:
-            out["warn"].append(f"{g.get('name') or ''} 제{g['tm']}회 — 저쪽에서 뺀 회차지만 이 기기에는 기록이 있어 그대로 둡니다.")
-            continue
-        gone.add(gk)
-        news.append(("drop", {k: g.get(k) for k in ("id", "name", "code", "kind", "tm", "issue", "why", "at")}, None))
-    used, free, drops = set(_ids()) | {g["id"] for g in _dropped()}, [], []
-    for item in news:
-        free.append(item[1]["id"] not in used)
-        used.add(item[1]["id"])
-    final = [(x, x[1]["id"]) for x, f in zip(news, free) if f]
-    for x, f in zip(news, free):
-        if not f:
-            final.append((x, f"c{max(int(i[1:]) for i in used) + 1:03d}"))
-            used.add(final[-1][1])
-    for (kind, d, s), cid in final:
-        if kind == "drop":
-            drops.append({**d, "id": cid})
-            continue
-        _write(_file(cid), {**d, "id": cid})
-        if s:
-            _write(_seal_file(cid), s)
-        _moved(out, d, cid)
-        out["added"].append(cid)
-    if drops:
-        _write(HOME / "dropped.json", _dropped() + drops)
+        d = {k: v for k, v in d.items() if k not in _LEGACY}
+        s = sealed.get(d.get("id")) if isinstance(d.get("id"), str) else None
+        at = s["result"].get("at") if isinstance(s, dict) and isinstance(s.get("result"), dict) else None
+        if isinstance(at, str):
+            d["seen"] = {"at": at, "why": "판단 규칙을 쓰기 전에 결과를 봉해 둔 기록"}
+        out.append(d)
     return out
 
 
-def mix(biz):
-    """사업마다 [{name, share(%), chg(%)}] → 매출 비중으로 가중한 등락률. 지수가 없는 사업이 있으면 내지 않는다."""
-    xs = [b for b in biz or [] if b.get("share")]
-    none = [b["name"] for b in xs if b.get("chg") is None]
-    w = sum(b["share"] for b in xs)
-    if not xs or none:
-        return {"avg": None, "share": w or None, "why": f"업종지수가 없는 사업이 있습니다: {' · '.join(none)}" if none else "사업별 매출 비중이 없습니다"}
-    return {"avg": sum(b["share"] * b["chg"] for b in xs) / w, "share": w, "why": None}
+def _first(*xs):
+    """가장 이른 시각 (없으면 None)."""
+    xs = [x for x in xs if isinstance(x, str) and x]
+    return min(xs) if xs else None
 
 
-def promises(rows, marks):
-    """약속 줄과 표시(직접 표시가 자동 표시보다 먼저) → 지킨 비율. 확인한 약속이 3건이 안 되면 비율을 내지 않는다."""
-    got = [m for m in ((marks or {}).get(r["id"]) or r.get("auto") for r in rows) if m in ("지킴", "어김")]
+def _merge(here, d):
+    """같은 회차의 두 기록을 합친다 — 판단은 판마다 먼저 한 쪽(나중 판단으로 덮지 않는다), 결과는 나중에 가져온 쪽 내용에 처음 가져온 시각은 이른 쪽,
+    결과를 본 시각은 이른 쪽. 사실 칸은 이 기기 것을 둔다."""
+    out = copy.deepcopy(here)
+    for v, j in (d.get("judged") or {}).items():
+        mine = (out.get("judged") or {}).get(v)
+        if isinstance(j, dict) and (not mine or (j.get("at") or "") < (mine.get("at") or "")):
+            out.setdefault("judged", {})[v] = j
+    a, b = here.get("result"), d.get("result")
+    if a or b:
+        newer = b if b and (not a or (b.get("at") or "") > (a.get("at") or "")) else a
+        out["result"] = {**newer, "first_at": _first((a or {}).get("first_at"), (b or {}).get("first_at"))}
+        out.pop("result_err", None)
+    seen = [x for x in (here.get("seen"), d.get("seen")) if isinstance(x, dict) and x.get("at")]
+    if seen:
+        out["seen"] = min(seen, key=lambda x: x["at"])
+    return out
+
+
+def import_all(b):
+    """내보낸 파일을 더한다 → {added, merged, same, skipped: [{id, name, tm, why}], warn}.
+
+    같은 회차(회사 · 종류 · 회차)끼리 합친다(_merge). 번호가 겹치는데 다른 회차면 새 번호를 준다.
+    발행일 뒤 공시가 사실 칸의 근거로 섞인 기록은 들이지 않는다. 달마다 돌린 자취도 합친다 (이 기기 것이 먼저).
+    1판 파일(봉인을 쓰던 때)도 읽는다 — 사람 칸은 버리고, 결과를 봉해 둔 기록은 그때 결과를 본 것으로 남긴다."""
+    if not isinstance(b, dict) or b.get("kind") != BUNDLE:
+        raise ValueError("투자 케이스에서 내보낸 파일이 아닙니다.")
+    if b.get("ver") not in (1, 2):
+        raise ValueError("이 프로그램이 읽지 못하는 판의 파일입니다 — 사이트나 대시보드를 새로 받아 주세요.")
+    cases = _from_v1(b) if b["ver"] == 1 else [d for d in b["cases"] if isinstance(d, dict)] if isinstance(b.get("cases"), list) else []
+    out = {"added": [], "merged": [], "same": [], "skipped": [], "warn": []}
+    have, used, idmap = {_meta(c)["key"]: c for c in _ids()}, set(_ids()), {}
+    for d in cases:
+        if not _fits(d):
+            _skip(out, d, "기록 형식이 맞지 않음")
+            continue
+        d = {k: v for k, v in d.items() if k not in _LEGACY}
+        try:
+            guard({k: v for k, v in d.items() if k not in ("result", "result_err", "seen", "judged")}, d["deal"]["issue"])
+        except ValueError as ex:
+            _skip(out, d, str(ex))
+            continue
+        cid = have.get(_key(d))
+        if cid:
+            here = load(cid)
+            new = _merge(here, d)
+            if _canon(new) == _canon(here):
+                out["same"].append(cid)
+            else:
+                _write(_file(cid), new)
+                out["merged"].append(cid)
+        else:
+            cid = d["id"] if d["id"] not in used else f"c{max([int(i[1:]) for i in used] + [0]) + 1:03d}"
+            used.add(cid)
+            have[_key(d)] = cid
+            _write(_file(cid), {**d, "id": cid})
+            out["added"].append(cid)
+        idmap[d["id"]] = cid
+    for ym, r in (b.get("runs") if isinstance(b.get("runs"), dict) else {}).items():
+        if not (isinstance(r, dict) and _YM.fullmatch(str(ym)) and isinstance(r.get("rows"), list) and isinstance(r.get("done") or {}, dict)):
+            continue
+        theirs = {}
+        for rc, e in (r.get("done") or {}).items():
+            if not (isinstance(e, dict) and re.fullmatch(r"\d{14}", str(rc))):
+                continue
+            if e.get("id") in idmap:
+                theirs[rc] = {**e, "id": idmap[e["id"]]}
+            elif not e.get("id") and e.get("kind") in ("건너뜀", "오류") and isinstance(e.get("skip"), str):
+                theirs[rc] = e
+        here = _read(_run_path(ym))
+        rows = [{"rc": x["rc"], "date": x.get("date")} for x in r["rows"] if isinstance(x, dict) and re.fullmatch(r"\d{14}", str(x.get("rc")))]
+        new = {"ym": ym, "at": r.get("at"), "calls": r.get("calls") or 0, "rows": rows, "done": theirs} if here is None else {**here, "done": {**theirs, **here["done"]}}
+        if new != here:
+            _write_run(new)
+    return out
+
+
+def promises(rows):
+    """약속 줄의 자동 표시(지킴 · 어김) → 지킨 비율. 확인된 약속이 3건이 안 되면 비율을 내지 않는다."""
+    got = [r.get("auto") for r in rows if r.get("auto") in ("지킴", "어김")]
     kept = got.count("지킴")
     return {"kept": kept, "seen": len(got), "ratio": kept / len(got) if len(got) >= 3 else None}
 
 
-def brier(p, real):
-    return None if p is None or real is None else (float(p) / 100 - (1.0 if real else 0.0)) ** 2
-
-
 def flow(face, hist, table=None, issue=None):
-    """발행액이 어디로 갔나 → {conv 전환, back 취득·상환, left 잔액, gap 공시 없이 줄어든 금액, steps}. hist = dart.history,
-    table = 정기보고서 미상환 표의 {date, balance}. 마지막 공시 뒤의 표에서 잔액이 더 적으면 그 차이는 까닭을 모르므로 gap에 둔다."""
-    bal, conv, back, steps, last = face, 0.0, 0.0, [], issue or ""
+    """발행액이 어디로 갔나 → {conv 전환, back 취득 · 상환, resold 재매각, left 잔액, gap 공시 없이 줄어든 금액, odd 쓰지 않은 공시 잔액, steps}.
+    발행액 + 재매각 = 전환 + 취득 + 잔액 + gap. hist = dart.history, table = 정기보고서 미상환 표의 {date, balance}.
+    공시의 잔액이 앞보다 늘었으면 앞서 되산 사채가 다시 잔액에 든 것으로 따로 센다(resold) — 다시 판 것(재매각)일 수도, 전환청구 공시의
+    '미전환사채 잔액'에 회사가 되사 가진 사채를 넣어 적은 것일 수도 있다. 되산 것보다 많이 늘었거나 발행액보다 큰 잔액은
+    적을 때 틀린 수로 보고 쓰지 않는다(odd에 까닭과 함께). 마지막 공시 뒤의 표에서 잔액이 더 적으면 그 차이는 까닭을 모르므로 gap에 둔다."""
+    bal, conv, back, resold, steps, odd, last = face, 0.0, 0.0, 0.0, [], [], issue or ""
+    tol = max(1.0, face * 1e-6)
+
+    def drop(h, b, why):
+        odd.append({"type": h["type"], "date": h["date"], "rc": h["rcept_no"], "balance": b, "why": why})
+
     for h in sorted((h for h in hist if h["type"] in ("conversion", "buyback")), key=lambda h: (h["date"] or "", h["rcept_no"])):
-        b = h.get("balance")
+        b, again = h.get("balance"), None
+        if b is not None and b > face + tol:
+            drop(h, b, f"공시에 적힌 잔액 {_won(b)}이 발행액 {_won(face)}보다 큽니다 — 적을 때 틀린 수로 보고 쓰지 않았습니다")
+            b = None
         if h["type"] == "buyback":
-            got = h.get("amount") if h.get("amount") is not None else (bal - b if b is not None else 0.0)
-            b = bal - got if b is None else b
+            got = h["amount"] if h.get("amount") is not None else (max(bal - b, 0.0) if b is not None else 0.0)
+            exp = bal - got
+            if b is not None and b > exp + tol:
+                if b - exp <= back - resold + tol:
+                    again = b - exp
+                else:
+                    drop(h, b, f"취득 뒤 잔액 {_won(b)}이 앞 잔액에서 취득액을 뺀 {_won(exp)}보다 큰데, 앞서 되산 사채가 그만큼 없습니다 — 쓰지 않았습니다")
+                    b = None
+            b = exp if b is None else b
             back += got
-            conv += max(bal - got - b, 0.0)
+            conv += max(exp - b, 0.0)
         elif b is None:
             continue
         else:
+            if b > bal + tol:
+                if b - bal > back - resold + tol:
+                    drop(h, b, f"잔액이 {_won(bal)}에서 {_won(b)}으로 늘었는데, 앞서 되산 사채가 그만큼 없습니다 — 쓰지 않았습니다")
+                    continue
+                again = b - bal
             got = max(bal - b, 0.0)
             conv += got
-        steps.append({"type": h["type"], "date": h["date"], "rc": h["rcept_no"], "amount": got, "left": b, "why": h.get("reason")})
+        resold += again or 0.0
+        steps.append({"type": h["type"], "date": h["date"], "rc": h["rcept_no"], "amount": got, "left": b, "why": h.get("reason"), "resold": again})
         bal, last = b, h["date"] or last
     gap = 0.0
     if table and table.get("balance") is not None and table["date"] >= last and table["balance"] < bal:
         gap, bal = bal - table["balance"], table["balance"]
-    return {"face": face, "conv": conv, "back": back, "left": bal, "gap": gap, "steps": steps}
+    return {"face": face, "conv": conv, "back": back, "resold": resold, "left": bal, "gap": gap, "odd": odd, "steps": steps}
 
 
 def touched(px, strikes, start, end):
@@ -728,7 +463,7 @@ _NEED = ["발행일", "만기일", "발행총액", "최초전환가격", "표면
 
 
 def holes(f, fixed=None):
-    """이론가치에 들어가는 조건 가운데 원문에서 읽지 못해 기본값이거나 빈 칸 → [이름]. 직접 넣은 값(fixed)이 있으면 채워진 것으로 본다."""
+    """이론가치에 들어가는 조건 가운데 원문에서 읽지 못해 기본값이거나 빈 칸 → [이름]. 옛 기록에 직접 넣어 둔 값(fixed)이 있으면 채워진 것으로 본다."""
     on = lambda k: k in f and (f[k].get("value") is not None or f[k].get("conf") == "low")
     bad = lambda k: (f.get(k) or {}).get("value") is None or f[k].get("conf") == "low" or any(e.get("text") == "" for e in f[k].get("evidence") or [])
     soft = lambda *ks: [k for k in ks if k in f]
@@ -977,7 +712,7 @@ def _parts_of(seg):
 
 
 def item3(c):
-    """사업 전망 — 매출과 이익이 움직인 방향. 앞으로의 전망은 사업보고서 '사업의 내용'을 읽고 직접 적는다."""
+    """사업 전망 — 매출과 이익이 움직인 방향 (앞으로의 전망 글은 읽지 않는다)."""
     rows, miss = [], []
     for key, name in (("rev", "매출"), ("op", "영업이익")):
         r = _year_row(c, key, name, "C")
@@ -1312,7 +1047,7 @@ def item12(c):
 def price_it(out, f, rate, fixed):
     """조건의 값을 계산해 out에 넣는다. 읽지 못한 조건이 있으면 계산하지 않고 칸을 알린다."""
     gaps = holes(f, fixed)
-    miss = [f"원문에서 읽지 못한 조건: {' · '.join(gaps)} — 원문을 보고 직접 넣으면 계산합니다"] if gaps else []
+    miss = [f"원문에서 읽지 못한 조건: {' · '.join(gaps)} — 기본값으로 메우지 않고 계산하지 않았습니다"] if gaps else []
     out.update(holes=gaps, fixed=dict(fixed or {}), worth=None)
     if not gaps and out["S"] and out["rf"]:
         out["worth"] = w = worth(f, out["S"], out["sigma"], out["rf"], rate, fixed)
@@ -1357,12 +1092,14 @@ def value_fact(c):
     elif end:
         T = engine.yf(dt.date.fromisoformat(c["issue"]), dt.date.fromisoformat(end))
         out["rf_T"] = {"T": T, "rate": screen._par(engine.RF_TENORS, c["rf"], T)}
+    if c["rf"] and c.get("rf_miss"):
+        keep.append(f"그날 한국은행 자료가 없는 만기({' · '.join(_yr(t) for t in c['rf_miss'])})는 빼고 앞뒤 만기 사이를 직선으로 이었습니다")
     price_it(out, f, loan.get("max"), {})
     return out
 
 
 def market_fact(c):
-    """시장 환경 — 발행일에 알 수 있던 숫자만. 사업 이름과 매출 비중은 사업보고서에서, 업종지수 코드는 직접 고른다."""
+    """시장 환경 — 발행일에 알 수 있던 숫자만. 사업 이름과 매출 비중은 사업보고서에서."""
     kind, parts, hd = _parts_of(c["seg"])
     miss, rows, m = [], [], c["mkt"] or []
     if not parts:
@@ -1436,7 +1173,7 @@ def promise(c):
         p = _paid_for(c, c["kind"], c["tm"], face, c["issue"])
         rows.append({"id": f"this|{c['deal']['rc']}", "kind": "이번 회차", "date": d0["date"], "what": f"처음 공시 {d0['date']}", "done": " · ".join(diff) or "발행액과 납입일은 그대로", "auto": None,
                      "why": "이번 발행을 처음 공시한 뒤 바뀐 것" + (f" · {p['title']} ({p['date']}): {_won(p['amount'])} 납입" if p else ""), "ev": _dev(c)})
-    for pat, kind, say in ((_OUTLOOK, "실적 전망", "전망한 숫자를 뒤의 실적과 직접 견줘 표시하세요"), (_FACILITY, "시설투자", "투자를 마쳤는지 뒤의 공시로 직접 확인해 표시하세요")):
+    for pat, kind, say in ((_OUTLOOK, "실적 전망", "전망한 숫자를 뒤의 실적과 견주지는 않습니다 — 지킴 · 어김을 세지 않는 약속"), (_FACILITY, "시설투자", "투자를 마쳤는지는 뒤의 공시로 가리지 않습니다 — 지킴 · 어김을 세지 않는 약속")):
         for d in _filings(c, pat)[:6]:
             rows.append({"id": f"say|{d['rcept_no']}", "kind": kind, "date": dart._iso(d["rcept_dt"]), "what": _nm(d), "done": "", "auto": None, "why": say, "ev": _ev(d["rcept_no"], listing._title(d))})
     if not u.get("found"):
@@ -1638,9 +1375,35 @@ def then_px(rows, acts, issue, today=None):
     return [(d, p / k0, v * k0 / dart.price_divisor_after(acts, d, today)[0]) for d, p, v in rows]
 
 
+def _yr(t):
+    return "91일" if t == 0.25 else f"{t:g}년"
+
+
 def rf_curve(day):
-    pts = [(t, pubrate._item(code, day)[1]) for t, code in pubrate.RF_ITEMS]
-    return [round(engine._interp(pts, t), 4) for t in engine.RF_TENORS]
+    """그날 한국은행 금리 → (Rf 16칸, 그날 자료가 없어 뺀 만기들). 빈 만기는 빼고 앞뒤 만기 사이를 직선으로 잇는다 — 곡선 칸 사이를 잇는 방식 그대로.
+    곡선 끝(91일 · 30년)이 비면 잇지 않고 멈춘다. 연결이 끊긴 것(OSError)은 자료 없음으로 보지 않는다."""
+    pts, miss = [], []
+    for t, code in pubrate.RF_ITEMS:
+        try:
+            pts.append((t, pubrate._item(code, day)[1]))
+        except RuntimeError:
+            miss.append(t)
+    ends = {pubrate.RF_ITEMS[0][0], pubrate.RF_ITEMS[-1][0]}
+    if miss and (ends & set(miss) or len(pts) < 2):
+        raise RuntimeError(f"그날 한국은행 금리 자료가 곡선 끝 만기({' · '.join(_yr(t) for t in miss)})에 없어 곡선을 만들지 않았습니다.")
+    return [round(engine._interp(pts, t), 4) for t in engine.RF_TENORS], miss
+
+
+def listed_then(stock, mk):
+    """지금 종목 코드와 그때 시장(발행일 앞 사업보고서의 '주권상장 여부') → (다룰지, 알림). 코스피 · 코스닥 회사의 전환사채만 다룬다.
+    지금 종목 코드가 없어도(상장폐지) 그때 코스피 · 코스닥 회사였으면 다룬다 — 살아남은 회사만 보면 성적이 부풀려진다."""
+    if mk == "N":
+        return False, "발행 때 코넥스 회사입니다 — 코스피 · 코스닥 회사의 전환사채만 다룹니다."
+    if mk in ("Y", "K"):
+        return True, None if stock else "지금 종목 코드가 없습니다(상장폐지된 회사일 수 있음) — 주가 · 시가총액처럼 시세로 재는 칸은 비어 있습니다."
+    if stock:
+        return True, None
+    return False, "발행 때 코스피 · 코스닥 회사였는지 확인하지 못했습니다 — 발행일 앞 사업보고서에 '주권상장 여부' 칸이 없고 지금 종목 코드도 없습니다."
 
 
 def gather(rc):
@@ -1654,8 +1417,6 @@ def gather(rc):
         raise ValueError(f"아직 납입 전인 발행입니다 (납입일 {issue}) — 납입된 뒤에 고르세요.")
     co, errs = dart.company(corp), []
     stock = (co.get("stock_code") or "").strip()
-    if not stock:
-        raise ValueError("종목 코드가 없는 회사입니다 — 상장 회사의 전환사채만 다룹니다.")
 
     def get(name, fn, none=None):
         try:
@@ -1672,6 +1433,11 @@ def gather(rc):
         rep, ann = reps[0] if reps else None, next((r for r in reps if r["type"] == "사업보고서"), None)
         ax = get("사업보고서", lambda: dart.document_xml(ann["rcept_no"]), "") if ann else ""
     mk, memo = market_of(ax, co.get("corp_cls")), []
+    go, note = listed_then(stock, mk)
+    if not go:
+        raise ValueError(note)
+    if note:
+        errs.append(note)
     with dart.asof(issue, market=mk):
         rx = (ax if rep == ann else get("정기보고서", lambda: dart.document_xml(rep["rcept_no"]), "")) if rep else ""
         since, names = listing._add_year(issue, -3), {d["rcept_no"]: d["report_nm"] for d in items}
@@ -1686,6 +1452,7 @@ def gather(rc):
         said = [{"d": d, "t": m.group(1)} for d in items if d["rcept_dt"] >= since3 and re.match(r"투자판단\s*관련\s*주요\s*경영\s*사항", _nm(d))
                 for m in [re.search(r"1\.\s*제목\s*(.+?)\s*2\.\s*주요\s*내용", get("주요경영사항 공시", lambda d=d: dart.plain(d["rcept_no"]), "") or "")] if m][:12]
         loans = [(r, get("차입이자율", lambda t=t: own_loans(t), {"n": 0})) for r, t in ((rep, rx), (ann, ax)) if r]
+        rf, rf_miss = get("무위험이자율", lambda: rf_curve(issue), (None, []))
         lrep, loan = next(((x, q) for x, q in loans if q["n"]), (rep, {"n": 0}))
         title = f"전환사채권발행결정{' 정정' if use['title'].startswith('[') else ''} ({use['date']})"
         c = {"corp": corp, "stock": stock, "issue": issue, "market": mk, "kind": "CB", "tm": use["tm"], "raw": raw, "dx": dart.document_xml(use["rc"]), "f": dart.parse_cb(raw, "CB"),
@@ -1694,7 +1461,7 @@ def gather(rc):
              "sheet": get("재무상태표", lambda: repay.sheet_of(balance.balance_tables(rep["rcept_no"]))) if rep else None, "interest": get("이자비용", lambda: O.interest(ax), {}) if ax else {},
              "listing": get("상장 유지 점검", lambda: listing.check(corp, issue)) if mk == "K" else None, "loan": loan, "lrep": lrep,
              "out": get("미상환 사채 표", lambda: balance.outstanding(rep["rcept_no"]), []) if rep else [], "uses": uses, "urep": urep, "raises": raises, "paid": paid, "said": said, "seg": get("부문별 매출", lambda: segment.read(ax)) if ax else None,
-             "px": get("주가", lambda: then_px(_naver(stock, issue)[0], dart.actions_now(corp), issue), []), "mkt": get("시장 환경", lambda: market_env(issue)), "rf": get("무위험이자율", lambda: rf_curve(issue))}
+             "px": get("주가", lambda: then_px(_naver(stock, issue)[0], dart.actions_now(corp), issue), []) if stock else [], "mkt": get("시장 환경", lambda: market_env(issue)), "rf": rf, "rf_miss": rf_miss}
         got = facts(c)
         got["measure"] = measure(c)
     val = lambda k: (c["f"].get(k) or {}).get("value")
@@ -1706,6 +1473,7 @@ def gather(rc):
 
 
 _UNPAID = re.compile(r"사채\s*원리금\s*미지급|회생절차\s*개시|파산\s*(?:신청|선고)")
+_UNDO = re.compile(r"기각|취하|해소|철회")
 _BIG = re.compile(r"원리금\s*미지급|기한\s*이익|주식\s*병합|감자\s*결정|회생|파산|상장\s*폐지|매매\s*거래\s*정지|최대주주\s*변경")
 
 
@@ -1717,29 +1485,74 @@ def outcome(d, hist, table, px, items, today, idx):
     strikes = [(issue, deal["price"])] + [(h["date"], h["after"]) for h in hist if h["type"] == "refix" and h.get("after") and (h["date"] or "") >= issue]
     hit = touched([(p[0], p[2]) for p in px], strikes, conv[0] or issue, min(conv[1] or deal.get("maturity") or today, today))
     later = [x for x in items if after_(dart._iso(x["rcept_dt"])) and not _nm(x).startswith("[") and (_BIG.search(_nm(x)) or listing.classify(x["report_nm"])) and dart.own(x["report_nm"])]
-    unpaid = [x for x in later if _UNPAID.search(_nm(x)) and x.get("mine", True)]
+    mat = deal.get("maturity")
+
+    def bad(x):
+        """나쁨의 근거인가 → unpaid(이 회차 원리금 미지급 — 만기 뒤에도) · fail(만기 전 회생 · 파산) · late(만기 뒤 회생 · 파산 — 세지 않음) · None."""
+        nm = _nm(x)
+        if not _UNPAID.search(nm) or _UNDO.search(nm) or not x.get("mine", True):
+            return None
+        if "원리금" in nm:
+            return "unpaid"
+        return "late" if mat and dart._iso(x["rcept_dt"]) > mat else "fail"
+    ks = {x["rcept_no"]: bad(x) for x in later}
+    unpaid = [x for x in later if ks[x["rcept_no"]] in ("unpaid", "fail")]
     left = f["left"] + f["gap"]
+    stuck = bool(table and table.get("seen") and mat and table["date"] > mat and (table.get("balance") or 0) > face * 0.001)
     end = min(deal.get("maturity") or today, today)
     a = next((p for p in sorted(px, reverse=True) if p[0] <= issue), None) or (min(px) if px else None)
     b = next((p for p in sorted(px, reverse=True) if p[0] <= end), None)
     ret = (b[1] / a[1] - 1) * 100 if a and b and b[0] > a[0] else None
     mkt = (idx or {}).get({"K": "KOSDAQ", "Y": "KOSPI"}.get(d["corp"].get("market")))
-    return {"flow": f, "touched": hit, "strikes": strikes, "loss": True if unpaid and left > face * 0.001 else False if left <= face * 0.001 else None,
-            "events": [{"date": dart._iso(x["rcept_dt"]), "title": _nm(x), "rc": x["rcept_no"], "unpaid": x in unpaid} for x in sorted(later, key=lambda x: x["rcept_no"])][:40],
+    return {"flow": f, "touched": hit, "strikes": strikes, "loss": True if unpaid and left > face * 0.001 else False if f["left"] <= face * 0.001 else None, "table": table, "stuck": stuck,
+            "events": [{"date": dart._iso(x["rcept_dt"]), "title": _nm(x), "rc": x["rcept_no"], "unpaid": ks[x["rcept_no"]] in ("unpaid", "fail"), "late": ks[x["rcept_no"]] == "late"}
+                       for x in sorted(later, key=lambda x: x["rcept_no"])][:40],
             "period": [a[0], b[0]] if ret is not None else None, "ret": ret, "idx": idx or {}, "mkt": mkt, "own": ret - mkt if ret is not None and mkt is not None else None, "at": today}
 
 
+def series_in(rc, deal):
+    """정기보고서 하나의 미상환 전환사채 표에서 이 회차 → {seen, balance(원)} (못 읽은 칸이면 balance None과 why) · 표가 없으면 None.
+    표에 다른 회차만 있거나 '-'뿐이면 이 회차는 다 없어진 것(잔액 0)으로 본다 — 표 자체가 없으면 0으로 보지 않는다.
+    번호가 같아도 표의 발행일이 31일 넘게 다르면 다른 사채로 본다."""
+    kind = deal.get("kind") or "CB"
+    seq = re.sub(r"\D", "", str(deal.get("tm") or "")).lstrip("0")
+    rows = [r for r in balance.outstanding(rc) if r["kind"] == kind and r["seq"] == seq and balance._days(r.get("issue") or "", deal["issue"]) <= 31]
+    if rows:
+        if any(r.get("unread") for r in rows):
+            return {"seen": True, "balance": None, "why": "잔액 칸을 읽지 못했습니다"}
+        if any(r["balance"] for r in rows) and not all(r.get("unit") for r in rows):
+            return {"seen": True, "balance": None, "why": "표에 금액 단위 글이 없어 원으로 바꾸지 못했습니다"}
+        return {"seen": True, "balance": float(sum(r["balance"] for r in rows))}
+    there = any(c.get("code") == f"{kind}_SEQ" for t in notes.xml_tables(rc) for r in t["rows"] for c in r)
+    return {"seen": False, "balance": 0.0} if there else None
+
+
+def balance_after(deal, reps, read, last, today):
+    """이 회차 잔액을 볼 정기보고서를 골라 읽는다 → {seen, balance, date, rc, title (, why)} 또는 None. reps = balance.reports (최신순), read(rc) = series_in.
+    만기가 지났으면 만기 뒤 첫 보고서, 거기 미상환 표가 없으면 마지막 공시(last) 뒤 · 만기 전의 마지막 보고서.
+    만기 전이면 마지막 공시 뒤의 가장 최근 보고서, 표가 없으면 그 앞 하나. 마지막 공시 앞의 보고서는 보지 않는다 — 보고서는 두 개까지만 (하나에 DART 1회)."""
+    mat, since = deal.get("maturity"), max(last or "", deal["issue"])
+    if mat and mat < today:
+        pool = sorted((r for r in reps if r["period"] > mat), key=lambda r: r["period"])[:1] + \
+            sorted((r for r in reps if since < r["period"] <= mat), key=lambda r: r["period"], reverse=True)[:1]
+    else:
+        pool = [r for r in reps if r["period"] > since]
+    for rep in pool[:2]:
+        got = read(rep["rcept_no"])
+        if got is not None:
+            return {**got, "date": rep["period"], "rc": rep["rcept_no"], "title": rep.get("report_nm")}
+    return None
+
+
 def fetch_outcome(d):
-    """발행 뒤의 공시 · 주가 · 지수를 모아 outcome으로."""
+    """발행 뒤의 공시 · 주가 · 지수를 모아 outcome으로. 공시로 잔액이 남았을 때만 정기보고서 미상환 표를 본다."""
     code, deal, today = d["corp"]["code"], d["deal"], dt.date.today().isoformat()
     items = dart.disclosures(code, years=dt.date.today().year - int(deal["issue"][:4]) + 2)
     hist = dart.history(code, deal["tm"], deal["kind"], items)
-    table = None
-    for rep in [r for r in balance.reports(code, items) if r["period"] > deal["issue"]][:2]:
-        hit = [r for r in balance.outstanding(rep["rcept_no"]) if r["seq"] == deal["tm"] and r["kind"] == deal["kind"]]
-        if hit:
-            table = {"date": rep["period"], "balance": sum(r["balance"] for r in hit), "rc": rep["rcept_no"]}
-            break
+    f0, table = flow(deal["face"], [h for h in hist if (h["date"] or "") >= deal["issue"]], None, deal["issue"]), None
+    if f0["left"] > deal["face"] * 0.001:
+        last = max([s["date"] or "" for s in f0["steps"]] + [deal["issue"]])
+        table = balance_after(deal, balance.reports(code, items), lambda rc: series_in(rc, deal), last, today)
     for x in items:
         if _UNPAID.search(_nm(x)) and "원리금" in _nm(x):
             x["mine"] = bool(re.search(rf"제?\s*{deal['tm']}\s*회", dart.plain(x["rcept_no"])))
@@ -1747,6 +1560,8 @@ def fetch_outcome(d):
     k0 = dart.price_divisor_after(acts, deal["issue"], today)[0]
     since, px_why = listing._add_year(deal["issue"], -1), None
     try:
+        if not d["corp"].get("stock"):
+            raise RuntimeError("종목 코드가 없어 시세를 받지 못했습니다.")
         got = _naver(d["corp"]["stock"], today, since)[0]
     except RuntimeError as ex:
         got, px_why = [], f"{ex} 상장폐지됐으면 시세가 남지 않을 수 있습니다."
@@ -1754,23 +1569,6 @@ def fetch_outcome(d):
     end = min(deal.get("maturity") or today, today, max(px)[0] if px else today)
     idx = {k: index_change(k, deal["issue"], end)["chg"] for k in ("KOSPI", "KOSDAQ")}
     return {**outcome(d, hist, table, px, items, today, idx), "table": table, "px_why": px_why}
-
-
-def share_market(d, res):
-    """고른 업종지수로 다시 본 시장 몫 — 사업마다 지수가 모두 있을 때만."""
-    biz = [b for b in d["mine"].get("biz") or [] if b.get("share")]
-    if not (res or {}).get("period") or not any(b.get("code") for b in biz):
-        return None
-    rows, bad = [], []
-    for b in biz:
-        try:
-            chg = index_change(b["code"], *res["period"])["chg"] if b.get("code") else None
-        except Exception as ex:
-            chg = None
-            bad.append(f"{b['code']} — {dart.scrub(str(ex))[:80]}")
-        rows.append({**b, "chg": chg})
-    m = mix(rows)
-    return {"rows": rows, "avg": m["avg"], "why": "받지 못한 업종지수: " + " · ".join(bad) if bad else m["why"], "own": res["ret"] - m["avg"] if m["avg"] is not None and res.get("ret") is not None else None}
 
 
 SCORE_VER = 1
@@ -1939,7 +1737,7 @@ def score_item(spec, m):
 
 
 def _term(d, k):
-    """조건 하나 → (공시가 말한 조건인가, 값). 직접 넣은 값(조건의 값 칸)이 먼저. 공시가 말했는데 못 읽은 칸은 (True, None) — holes()와 같은 셈."""
+    """조건 하나 → (공시가 말한 조건인가, 값). 옛 기록에 직접 넣어 둔 값(조건의 값 칸)이 먼저. 공시가 말했는데 못 읽은 칸은 (True, None) — holes()와 같은 셈."""
     fx = ((d.get("facts") or {}).get("value") or {}).get("fixed") or {}
     if k in fx:
         return True, fx[k]
@@ -1962,10 +1760,10 @@ def _na(why):
 
 
 def _late(d):
-    """기록을 열 때 재는 것 — 약속 (직접 표시가 먼저) · 조건의 값 · 발행 조건 (직접 넣은 조건이 먼저)."""
+    """점수를 매길 때 재는 것 — 약속(자동 표시) · 조건의 값 · 발행 조건."""
     f, out = d.get("facts") or {}, {}
-    pr = promises((f.get("promise") or {}).get("rows") or [], (d.get("mine") or {}).get("promise") or {})
-    out["promise_rate"] = (_v(pr["ratio"] * 100, _pct(pr["ratio"], 0), f"확인된 약속 {pr['seen']}건 가운데 {pr['kept']}건 지킴 (약속 칸 — 직접 표시가 자동 표시보다 먼저)")
+    pr = promises((f.get("promise") or {}).get("rows") or [])
+    out["promise_rate"] = (_v(pr["ratio"] * 100, _pct(pr["ratio"], 0), f"확인된 약속 {pr['seen']}건 가운데 {pr['kept']}건 지킴 (약속 칸의 자동 표시)")
                            if pr["ratio"] is not None else _no(f"지킴 · 어김으로 확인된 약속이 {pr['seen']}건 — 3건이 안 되면 비율을 내지 않습니다"))
     val = f.get("value") or {}
     w = val.get("worth")
@@ -1981,7 +1779,7 @@ def _late(d):
     if not on:
         out["put_m"] = _v("Put 없음", "Put 없음", "발행결정에 조기상환청구권(Put) 조항이 없습니다")
     elif not put:
-        out["put_m"] = _no("Put 시작일을 읽지 못했습니다 — 조건의 값 칸에서 직접 넣으면 잽니다")
+        out["put_m"] = _no("Put 시작일을 읽지 못했습니다")
     else:
         mo = dart.months_between(issue, put)
         out["put_m"] = _v(mo, f"{_n(round(mo, 1))}개월", f"발행 {issue} → Put 시작 {put}")
@@ -1990,7 +1788,7 @@ def _late(d):
     if not on or lim == 0:
         out["call_pct"] = _v("Call 없음", "Call 없음", "발행결정에 매도청구권(Call) 조항이 없거나 한도가 0")
     elif lim is None:
-        out["call_pct"] = _no("Call 한도를 읽지 못했습니다 — 조건의 값 칸에서 직접 넣으면 잽니다")
+        out["call_pct"] = _no("Call 한도를 읽지 못했습니다")
     else:
         pc = lim * 100 if lim <= 1 else lim
         out["call_pct"] = _v(pc, f"{_n(pc)}%", "발행금액 가운데 회사 · 지정한 사람이 사 갈 수 있는 비율")
@@ -2013,7 +1811,7 @@ def auto_score(d, ver=None):
     done = [n for n, x in items.items() if x["score"] is not None]
     return {"ver": ver, "items": items, "low": sorted(done, key=lambda n: (items[n]["score"], int(n)))[:2],
             "gate": [n for n in GATE if items[n]["score"] is not None and items[n]["score"] < GATE_LOW],
-            "why": None if "measure" in f else "점수를 매기기 전에 모은 기록이라 잰 값이 없습니다 — ‘사실 다시 모으기’를 누르면 매깁니다 (적은 글과 원문 확인 표시는 그대로 둡니다)"}
+            "why": None if "measure" in f else "점수를 매기기 전에 모은 기록이라 잰 값이 없습니다"}
 
 
 def rules_auto(ver=None):
@@ -2362,107 +2160,485 @@ def _m_overhang(c):
                          if rate is not None else _no("미상환 표에서 주식 수 · 발행주식총수를 읽지 못했습니다"))}
 
 
+RESULT_VER = 2
+JUDGE_VER = 1
+JUDGES = {1: {"low": 3, "low_n": 3, "unknown_n": 3, "made": "2026-12-21"}}
+STALE = 30
+
+
+def _knock_caps(lo):
+    """lo점 미만으로 묶는 상한 이름들 (점수 기준표에서)."""
+    return list(dict.fromkeys(k["label"] for it in AUTO[SCORE_VER].values() for k in it.get("caps") or [] if k["max"] < lo))
+
+
+def _judge_say(R):
+    """규칙 판 → [{key, say}] — 판단에 쓰는 숫자로 글을 만든다 (기준표 글과 판단이 어긋나지 않게)."""
+    lo, gate = R["low"], " · ".join(f"{n}. {NAME[n]}" for n in GATE)
+    return [{"key": "gate", "say": f"안 넣는다 — 관문 항목({gate}) 가운데 하나라도 {lo}점 미만"},
+            {"key": "knock", "say": f"안 넣는다 — {lo}점 미만으로 묶는 상한에 걸림 ({' · '.join(_knock_caps(lo))})"},
+            {"key": "many", "say": f"안 넣는다 — {lo}점 미만 항목이 {R['low_n']}개 이상"},
+            {"key": "gate_unknown", "say": "판단 못 함 — 위에 걸리지 않았는데 관문 항목에 '확인 못 함'이 있음"},
+            {"key": "unknown", "say": f"판단 못 함 — 위에 걸리지 않았는데 '확인 못 함'이 {R['unknown_n']}개 이상"},
+            {"key": "pass", "say": "넣는다 — 그 밖의 경우"}]
+
+
+def _nn(x):
+    return "?" if x is None else _n(x)
+
+
+def judge(auto, ver=None):
+    """자동 점수 → {ver, decision, rules: [{key, say}], line, low, unknown, knock, scores}.
+    안 넣는다를 먼저 본다 — 안 넣을 까닭이 확인됐으면 다른 칸을 못 읽었어도 안 넣는다.
+    넣는다는 관문 항목을 모두 확인했고 '확인 못 함'이 적을 때만. 못 잰 칸을 점수로 메우지 않는다."""
+    ver = ver or JUDGE_VER
+    R, its = JUDGES[ver], auto["items"]
+    order = sorted(its, key=int)
+    sc = {n: its[n].get("score") for n in order}
+    lo = R["low"]
+    low = [n for n in order if sc[n] is not None and sc[n] < lo]
+    unknown = [n for n in order if sc[n] is None]
+    knock = [{"no": n, "label": k["label"], "max": k["max"]} for n in order for k in its[n].get("caps") or [] if k.get("hit") is True and k["max"] < lo]
+    name = lambda n: f"{n}. {NAME[n]}"
+    rules = []
+    gl = [n for n in GATE if n in low]
+    if gl:
+        rules.append(("gate", f"관문 항목 {lo}점 미만: " + " · ".join(f"{name(n)} {_nn(sc[n])}점" for n in gl)))
+    if knock:
+        rules.append(("knock", f"{lo}점 미만으로 묶는 상한: " + " · ".join(f"{k['label']} ({name(k['no'])})" for k in knock)))
+    if len(low) >= R["low_n"]:
+        rules.append(("many", f"{lo}점 미만 {len(low)}개: " + " · ".join(f"{name(n)} {_nn(sc[n])}점" for n in low)))
+    if rules:
+        decision = "안 넣는다"
+    else:
+        gu = [n for n in GATE if n in unknown]
+        if gu:
+            rules.append(("gate_unknown", "관문 항목 확인 못 함: " + " · ".join(name(n) for n in gu)))
+        if len(unknown) >= R["unknown_n"]:
+            rules.append(("unknown", f"확인 못 함 {len(unknown)}개: " + " · ".join(name(n) for n in unknown)))
+        decision = "판단 못 함" if rules else "넣는다"
+        if not rules:
+            rules.append(("pass", f"관문 항목 모두 {lo}점 이상 · {lo}점 미만 {len(low)}개 · 확인 못 함 {len(unknown)}개"))
+    return {"ver": ver, "decision": decision, "rules": [{"key": k, "say": t} for k, t in rules], "line": rules[0][1], "low": low, "unknown": unknown,
+            "knock": knock, "scores": sc}
+
+
+def verdict(res):
+    """결과(outcome) → (좋음 · 본전 · 나쁨 · 아직 모름, 까닭). 지금 결과 판정(loss · touched)을 그대로 쓴다."""
+    res = res or {}
+    loss, t = res.get("loss"), res.get("touched") or {}
+    tb, fl = res.get("table") or {}, res.get("flow") or {}
+    if loss is True:
+        return "나쁨", "이 회차 원리금을 못 준 공시가 있거나 만기 전에 회생 · 파산 공시가 났고, 그때 공시로 본 잔액이 남아 있었습니다"
+    if loss is not False:
+        if res.get("stuck"):
+            return "아직 모름", (f"만기 뒤 정기보고서({tb.get('date')})에도 이 회차 잔액 {_won(tb.get('balance'))}이 남아 있습니다 — "
+                                 "원리금을 못 준 공시는 없어 어떻게 끝났는지 모릅니다")
+        return "아직 모름", "잔액이 남았고 원리금을 못 준 공시도 없습니다 — 아직 끝나지 않았거나 어떻게 끝났는지 공시로 확인되지 않은 건입니다"
+    how = "" if not (fl.get("gap") and tb) else f" ({tb.get('date')} 정기보고서 미상환 표에 이 회차가 없습니다)" if not tb.get("seen") \
+        else f" ({tb.get('date')} 정기보고서 미상환 표에 이 회차 잔액이 0입니다)"
+    if t.get("hit") is True:
+        return "좋음", f"잔액이 다 없어졌고{how}, 전환할 수 있던 동안 종가가 그날 전환가를 넘었습니다 ({t.get('date')} 종가 {_nn(t.get('close'))}원 · 전환가 {_nn(t.get('strike'))}원)"
+    if t.get("hit") is False:
+        return "본전", f"잔액이 다 없어졌지만{how}, 전환할 수 있던 동안 종가가 그날 전환가를 넘은 적이 없습니다"
+    return "아직 모름", f"잔액은 다 없어졌지만{how} 주가를 받지 못해 좋음 · 본전을 가르지 못했습니다"
+
+
+def grade(decision, v):
+    """판단 × 결과 → 맞음 · 틀림 · None(채점 안 함 — 판단 못 함 · 아직 모름 · 결과 전)."""
+    if decision == "넣는다" and v in ("좋음", "본전", "나쁨"):
+        return "틀림" if v == "나쁨" else "맞음"
+    if decision == "안 넣는다" and v in ("좋음", "본전", "나쁨"):
+        return "맞음" if v == "나쁨" else "틀림"
+    return None
+
+
+def _jprint(j):
+    """판단의 지문 — 판 · 시각 · 판단 · 점수 · 걸린 상한. 저장한 파일을 고쳐 판단을 바꾸면 어긋난다."""
+    body = json.dumps(_canon({k: j.get(k) for k in ("ver", "score_ver", "at", "decision", "scores", "knock")}), ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
+
+
+def decide(cid, ver=None):
+    """기록 하나를 판단 규칙으로 판단해 저장한다 → 판단. 그 판으로 이미 판단했으면 그대로 둔다 (먼저 한 판단을 덮지 않는다)."""
+    ver = ver or JUDGE_VER
+    d = load(cid)
+    have = (d.get("judged") or {}).get(str(ver))
+    if have:
+        return have
+    auto = auto_score(d)
+    j = {**judge(auto, ver), "score_ver": auto["ver"], "at": _now()}
+    j["hash"] = _jprint(j)
+    d.setdefault("judged", {})[str(ver)] = j
+    _write(_file(cid), d)
+    return j
+
+
+_tally = threading.local()
+
+
+def _counted(fn):
+    """DART 호출(dart._get)을 이 스레드에서 센다 — 돌리기 한 걸음마다 몇 번 불렀는지 남긴다 (모든 DART 요청이 dart._get을 지난다)."""
+    if getattr(fn, "_counted", False):
+        return fn
+
+    def wrap(path, **params):
+        _tally.n = getattr(_tally, "n", 0) + 1
+        return fn(path, **params)
+
+    wrap._counted = True
+    return wrap
+
+
+dart._get = _counted(dart._get)
+
+
+class Quota(RuntimeError):
+    """DART 하루 호출 한도(020)에 걸렸다 — 그 건은 저장하지 않고 멈춘다."""
+
+
+QUOTA_SAY = "DART 하루 호출 한도(020)에 걸려 멈췄습니다 — 이 건은 저장하지 않았습니다. 한도가 풀리는 내일 [돌리기]를 누르면 이 건부터 이어 갑니다."
+
+
+def _spent_all():
+    """오늘 모든 인증키가 한도에 걸렸나 (dart._get이 020을 받으면 그 키를 그날 쓰지 않는다)."""
+    today = dt.datetime.now(_KST).date().isoformat()
+    try:
+        ks = dart.api_keys()
+    except RuntimeError:
+        return False
+    return bool(ks) and all(dart._spent.get(k) == today for k in ks)
+
+
+def _quota(ex=None):
+    return _spent_all() or (ex is not None and bool(re.search(r"DART [\w./]+: 020\b|한도\(020\)", str(ex))))
+
+
+_YM = re.compile(r"20\d\d-(?:0[1-9]|1[0-2])")
+
+
+def _ym_ok(ym):
+    if not _YM.fullmatch(str(ym or "")):
+        raise ValueError("달은 2023-01처럼 적어 주세요.")
+    a = dt.date.fromisoformat(ym + "-01")
+    if market.edate(a, 1) > dt.date.today():
+        raise ValueError(f"{ym}은 아직 끝나지 않은 달입니다 — 결과가 나올 만큼 지난 달을 고르세요.")
+    return a
+
+
+def month_rows(ym):
+    """그 달에 처음 나온 전환사채 발행결정 → [{rc, date}] 접수 순서. 정정 공시는 빼고, DART 목록의 지금 이름 · 시장 구분은 남기지 않는다 —
+    상장폐지돼 지금 '기타'로 바뀐 회사를 빼면 살아남은 회사만 보게 된다 (그때 시장은 gather가 발행일 앞 사업보고서로 본다)."""
+    a = _ym_ok(ym)
+    b = market.edate(a, 1) - dt.timedelta(days=1)
+    xs = {d["rcept_no"]: d for d in _pages(bgn_de=a.strftime("%Y%m%d"), end_de=b.strftime("%Y%m%d"))
+          if _CB.search(d["report_nm"]) and dart.own(d["report_nm"]) and not _nm(d).startswith("[")}
+    return [{"rc": rc, "date": dart._iso(xs[rc]["rcept_dt"])} for rc in sorted(xs)]
+
+
+def _run_path(ym):
+    return HOME / "runs" / f"{ym}.json"
+
+
+def _write_run(r):
+    _write(_run_path(r["ym"]), r)
+
+
+def _runs():
+    return [r for p in sorted((HOME / "runs").glob("*.json")) if _YM.fullmatch(p.stem) for r in [_read(p)] if r] if (HOME / "runs").exists() else []
+
+
+def _run(ym):
+    """그 달 돌린 자취 — 처음이면 달 목록을 받아 둔다 (지난 달의 목록은 바뀌지 않으니 다시 부르지 않는다)."""
+    _ym_ok(ym)
+    r = _read(_run_path(ym))
+    if r is None:
+        _tally.n = 0
+        try:
+            rows = month_rows(ym)
+        except Exception as ex:
+            if _quota(ex):
+                raise Quota(QUOTA_SAY.replace("이 건은 저장하지 않았습니다", "달 목록을 받지 못했습니다")) from None
+            raise
+        r = {"ym": ym, "at": _now(), "calls": _tally.n, "rows": rows, "done": {}}
+        _write_run(r)
+    return r
+
+
+_META = {}
+
+
+def _meta(cid):
+    """기록 하나의 요약 (찾기 · 성적표용) — 파일을 고치지 않았으면 다시 읽지 않는다 (_write가 지운다)."""
+    p = _file(cid)
+    tag = (str(p), p.stat().st_mtime_ns)
+    hit = _META.get(cid)
+    if hit and hit[0] == tag:
+        return hit[1]
+    d = load(cid)
+    deal, res = d["deal"], d.get("result")
+    first = deal.get("first") or {}
+    m = {"id": cid, "key": _key(d), "first": first.get("rc") or deal.get("rc"), "ym": (first.get("date") or deal.get("date") or deal["issue"])[:7],
+         "name": d["corp"].get("name"), "tm": deal.get("tm"), "issue": deal.get("issue"),
+         "judged": {v: {**{k: j.get(k) for k in ("ver", "decision", "line", "at")}, "ok": j.get("hash") == _jprint(j)} for v, j in (d.get("judged") or {}).items()},
+         "result": {k: res.get(k) for k in ("v", "why", "rv", "at", "first_at")} if res else None, "result_err": d.get("result_err"),
+         "seen": d.get("seen") if isinstance(d.get("seen"), dict) else None, "calls": d.get("calls") or {}}
+    _META[cid] = (tag, m)
+    return m
+
+
+def _by_first(rc):
+    return next((c for c in _ids() if _meta(c)["first"] == rc), None)
+
+
+def _old(at, days=STALE):
+    try:
+        return dt.datetime.fromisoformat(_now()) - dt.datetime.fromisoformat(at) > dt.timedelta(days=days)
+    except (TypeError, ValueError):
+        return True
+
+
+def _needs_result(m):
+    """결과를 (다시) 가져올 기록인가 — 판단했고, 결과가 없거나 옛 결과 판정 판으로 나눴거나 '아직 모름'이 오래됐거나, 못 가져온 지 오래됐을 때."""
+    if not m["judged"]:
+        return False
+    r, e = m["result"], m["result_err"]
+    if r:
+        return r.get("rv") != RESULT_VER or (r["v"] == "아직 모름" and _old(r["at"]))
+    return not e or _old(e.get("at"))
+
+
+def plan(ym):
+    """그 달 할 일 → {ym, n, todo: [접수번호 — 아직 판단하지 않은 것, 접수 순서], settle: [결과를 가져올 기록], done: {판단 · 건너뜀 · 오류}, calls}."""
+    r = _run(ym)
+    done = r["done"]
+    ids = list(dict.fromkeys(e["id"] for e in done.values() if e.get("id")))
+    return {"ym": ym, "n": len(r["rows"]), "todo": [x["rc"] for x in r["rows"] if x["rc"] not in done], "settle": [c for c in ids if _needs_result(_meta(c))],
+            "done": {"판단": sum(1 for e in done.values() if e.get("id")), "건너뜀": sum(1 for e in done.values() if e.get("kind") == "건너뜀"),
+                     "오류": sum(1 for e in done.values() if e.get("kind") == "오류")}, "calls": r.get("calls") or 0}
+
+
+def _step_out(rc, e):
+    if e.get("id"):
+        m = _meta(e["id"])
+        j = m["judged"].get(str(JUDGE_VER)) or {}
+        return {"rc": rc, "id": e["id"], "decision": j.get("decision"), "line": j.get("line"), "name": m["name"], "issue": m["issue"], "calls": e.get("calls") or 0}
+    return {"rc": rc, "skip": e["skip"], "kind": e["kind"], "calls": e.get("calls") or 0}
+
+
+def step(ym, rc):
+    """그 달 발행결정 하나를 판단까지 → {rc, id, decision, line, name, issue, calls} 또는 {rc, skip, kind(건너뜀 · 오류), calls}.
+    한도(020)에 걸리면 기록도 자취도 남기지 않고 Quota를 낸다 — 다음 날 그 건부터 이어 간다. 이미 한 건은 다시 모으지 않는다."""
+    r = _run(ym)
+    if rc not in {x["rc"] for x in r["rows"]}:
+        raise ValueError("그 달 목록에 없는 접수번호입니다.")
+    if rc in r["done"]:
+        return _step_out(rc, r["done"][rc])
+    if _spent_all():
+        raise Quota(QUOTA_SAY)
+    _tally.n = 0
+    cid, note, new = _by_first(rc), None, False
+    try:
+        if cid is None:
+            case = gather(rc)
+            if _spent_all():
+                raise Quota(QUOTA_SAY)
+            cid = create(case)
+            first = _meta(cid)["first"]
+            if first != rc:
+                note = {"skip": f"같은 회차(제{case['deal']['tm']}회)를 앞선 발행결정({first})으로 이미 기록했습니다 ({cid})", "kind": "건너뜀"}
+            new = True
+        if note is None:
+            decide(cid)
+    except Quota:
+        raise
+    except Exception as ex:
+        if _quota(ex):
+            raise Quota(QUOTA_SAY) from None
+        note = {"skip": dart.scrub(str(ex))[:300], "kind": "건너뜀"} if isinstance(ex, ValueError) else \
+            {"skip": f"{type(ex).__name__}: {dart.scrub(str(ex))[:240]}", "kind": "오류"}
+    calls = _tally.n
+    if note is None and new:
+        d = load(cid)
+        d.setdefault("calls", {})["judge"] = calls
+        _write(_file(cid), d)
+    r["done"][rc] = {**(note or {"id": cid}), "at": _now(), "calls": calls}
+    _write_run(r)
+    return _step_out(rc, r["done"][rc])
+
+
+def settle(cid):
+    """판단을 저장한 기록의 결과를 가져와 나눈다 → {id, v, why, calls} 또는 {id, err, calls}. 처음 가져온 시각(first_at)은 바꾸지 않는다."""
+    d = load(cid)
+    if not d.get("judged"):
+        raise ValueError("판단을 저장한 뒤에 결과를 가져옵니다.")
+    if _spent_all():
+        raise Quota(QUOTA_SAY)
+    _tally.n = 0
+    try:
+        res = fetch_outcome(d)
+    except Exception as ex:
+        if _quota(ex):
+            raise Quota(QUOTA_SAY) from None
+        d["result_err"] = {"at": _now(), "why": f"{type(ex).__name__}: {dart.scrub(str(ex))[:240]}", "calls": _tally.n}
+        _write(_file(cid), d)
+        return {"id": cid, "err": d["result_err"]["why"], "calls": _tally.n}
+    if _spent_all():
+        raise Quota(QUOTA_SAY)
+    v, why = verdict(res)
+    now, old = _now(), d.get("result") or {}
+    d["result"] = {**res, "v": v, "why": why, "rv": RESULT_VER, "at": now, "first_at": old.get("first_at") or now}
+    d.pop("result_err", None)
+    d.setdefault("calls", {})["result"] = _tally.n
+    _write(_file(cid), d)
+    return {"id": cid, "v": v, "why": why, "calls": _tally.n}
+
+
+def _fair(m, j):
+    """그 판단을 채점에 넣을 수 있나 → 뺄 까닭 (넣으면 None)."""
+    if not j.get("ok"):
+        return "판단을 저장한 뒤 바뀜 — 지문이 맞지 않습니다"
+    seen = _first((m["result"] or {}).get("first_at"), (m["seen"] or {}).get("at"))
+    if seen and seen <= (j.get("at") or ""):
+        why = (m["seen"] or {}).get("why") if (m["seen"] or {}).get("at") == seen else None
+        return "결과를 본 뒤 판단 — " + (why or "결과를 가져온 뒤에 내린 판단입니다")
+    return None
+
+
+def _rate(k, n):
+    return {"k": k, "n": n, "pct": round(k / n * 100, 1) if n else None}
+
+
+def board(ver=None, ym=None):
+    """성적표 → {ver, ym, months, table: {판단: {결과: 건수}}, lines: {bad_in, bad_all, miss, hit}, rows, excluded, skipped, calls}.
+    결과를 본 뒤 내린 판단과 저장 뒤 바뀐 판단은 숫자에서 빼고 목록에 까닭과 함께 둔다."""
+    ver = int(ver or JUDGE_VER)
+    if ver not in JUDGES:
+        raise ValueError("그런 판단 규칙 판이 없습니다.")
+    if ym and not _YM.fullmatch(str(ym)):
+        raise ValueError("달은 2023-01처럼 적어 주세요.")
+    heads = VERDICT + ("결과 전",)
+    table = {k: {h: 0 for h in heads} for k in DECIDE}
+    rows, excluded, months, calls, hits = [], [], {r["ym"] for r in _runs()}, {"judge": 0, "result": 0, "list": sum(r.get("calls") or 0 for r in _runs())}, [0, 0]
+    for cid in _ids():
+        m = _meta(cid)
+        j = m["judged"].get(str(ver))
+        if not j:
+            continue
+        months.add(m["ym"])
+        if ym and m["ym"] != ym:
+            continue
+        calls["judge"] += m["calls"].get("judge") or 0
+        calls["result"] += m["calls"].get("result") or 0
+        res = m["result"]
+        v, out = (res or {}).get("v"), _fair(m, j)
+        g = None if out else grade(j["decision"], v)
+        rows.append({"id": cid, "ym": m["ym"], "first": m["first"], "issue": m["issue"], "name": m["name"], "tm": m["tm"], "decision": j["decision"], "line": j["line"], "v": v,
+                     "why_v": (res or {}).get("why"), "err": (m["result_err"] or {}).get("why") if not res else None, "grade": g,
+                     "miss": not out and j["decision"] == "안 넣는다" and v == "좋음", "out": out})
+        if out:
+            excluded.append({"id": cid, "why": out})
+            continue
+        table[j["decision"]][v or "결과 전"] += 1
+        if g:
+            hits[0] += g == "맞음"
+            hits[1] += 1
+    known = lambda k: sum(table[k][h] for h in ("좋음", "본전", "나쁨"))
+    sk = [{"rc": rc, "ym": r["ym"], "kind": e["kind"], "why": e["skip"], "at": e.get("at"), "calls": e.get("calls") or 0} for r in _runs() if not ym or r["ym"] == ym
+          for rc, e in sorted(r["done"].items()) if e.get("kind")]
+    calls["judge"] += sum(x["calls"] for x in sk)
+    return {"ver": ver, "ym": ym, "months": sorted(months), "table": table,
+            "lines": {"bad_in": _rate(table["넣는다"]["나쁨"], known("넣는다")), "bad_all": _rate(sum(table[k]["나쁨"] for k in DECIDE), sum(known(k) for k in DECIDE)),
+                      "miss": _rate(table["안 넣는다"]["좋음"], known("안 넣는다")), "hit": _rate(*hits)},
+            "rows": sorted(rows, key=lambda x: (x["ym"], x["first"] or "", x["id"])), "excluded": excluded,
+            "skipped": {"n": {"건너뜀": sum(1 for x in sk if x["kind"] == "건너뜀"), "오류": sum(1 for x in sk if x["kind"] == "오류")}, "rows": sk}, "calls": calls}
+
+
+def view(cid):
+    """건 하나 (보기만) → 회사 · 발행 조건 · 판단(판마다) · 판단할 때의 점수(잰 것 · 구간 · 근거) · 결과와 근거 공시 · 호출 수."""
+    d = load(cid)
+    m = _meta(cid)
+    js = d.get("judged") or {}
+    j = js.get(str(JUDGE_VER)) or (js[max(js, key=int)] if js else None)
+    sv = (j or {}).get("score_ver")
+    mj = m["judged"].get(str(j["ver"])) if j else None
+    return {"id": cid, "ym": m["ym"], "corp": d["corp"], "deal": d["deal"], "judged": js, "judge": j, "out": _fair(m, mj) if mj else None,
+            "auto": auto_score(d, sv if sv in AUTO else None), "result": d.get("result"), "result_err": d.get("result_err"), "seen": m["seen"],
+            "calls": d.get("calls") or {}, "errs": d.get("errs") or [], "reports": d.get("reports") or []}
+
+
 JSON = "application/json; charset=utf-8"
-FIX = {"발행총액": 0, "최초전환가격": 0, "Refix최소": 0, "Put연회수": 0, "Call연회수": 0, "전환가조정연회수": 0, "표면이자율": 0, "만기이자율": 0, "YTP": 0, "YTC": 0, "Call한도": 0,
-       "만기일": 1, "Put초일": 1, "Put말일": 1, "Call초일": 1, "Call말일": 1}
 
 RULES = {
-    "groups": GROUPS, "items": [{"no": n, "group": g, "name": t, "what": w} for n, g, t, w in ITEMS], "grades": GRADES, "decide": DECIDE, "gate": GATE, "marks": MARKS,
+    "groups": GROUPS, "items": [{"no": n, "group": g, "name": t, "what": w} for n, g, t, w in ITEMS], "gate": GATE, "decide": DECIDE, "verdict": VERDICT, "run": RUN,
     "note": "공시로 확인할 수 있게 직접 정한 기준입니다. 12개 항목마다 잴 것과 구간을 정해 두고 0~10점을 매깁니다 — 구간에 출처가 있으면 출처를, 없으면 '내 기준'이라고 적었습니다. "
             "항목끼리 더한 총점은 내지 않습니다 — 항목끼리 비중을 정할 근거가 없어서입니다.",
     "auto": rules_auto(),
+    "judge": {"ver": JUDGE_VER, "made": JUDGES[JUDGE_VER]["made"], "rules": _judge_say(JUDGES[JUDGE_VER]),
+              "note": f"숫자({JUDGES[JUDGE_VER]['low']}점 · {JUDGES[JUDGE_VER]['low_n']}개 · {JUDGES[JUDGE_VER]['unknown_n']}개)는 내 기준입니다 — 결과를 보기 전에 정했습니다. "
+                      "결과를 보고 바꾸면 판을 올리고 다른 기간으로 다시 채점합니다. 확률은 내지 않습니다 — 점수를 확률로 바꿀 근거가 없어서입니다."},
+    "result": [["좋음", "잔액이 다 없어졌고(상환 · 전환 · 취득 — 공시로, 공시로 남은 잔액은 정기보고서 미상환 표로 확인), 전환할 수 있던 동안 종가가 그날 전환가를 한 번이라도 넘음"],
+               ["본전", "잔액이 다 없어졌지만 종가가 그날 전환가를 넘은 적이 없음"],
+               ["나쁨", "이 회차 원리금을 못 준 공시가 있거나 만기 전에 회생 · 파산 공시가 났고(기각 · 사유 해소 공시는 세지 않음), 그때 공시로 본 잔액이 남음"],
+               ["아직 모름", "잔액이 남았고 못 준 공시도 없음(만기 뒤 정기보고서에 잔액이 남아 있어도) · 주가를 받지 못해 좋음과 본전을 가르지 못함 — 채점하지 않음"]],
+    "grade": [["맞음", "넣는다 → 좋음 · 본전, 안 넣는다 → 나쁨"], ["틀림", "넣는다 → 나쁨, 안 넣는다 → 좋음 · 본전 (안 넣었는데 좋음이면 놓친 기회)"],
+              ["채점 안 함", "판단 못 함 · 아직 모름 · 결과 전"]],
     "how": [
         ["발행일까지만", "사실 칸과 근거는 모두 납입일까지 접수된 공시에서 모읍니다. 같은 회차를 여러 번 정정했으면 납입일까지 나온 마지막 판을 씁니다. 납입일 뒤의 공시가 섞이면 저장하지 않습니다."],
         ["점수 매기는 법", "항목마다 잴 것을 공시와 시세로 재고, 기준표의 구간에 넣어 0~10점을 줍니다. 항목 점수는 잰 것들의 평균(소수 한 자리 반올림)이고, "
                           "상한에 걸리면 상한까지만입니다. 해당 없는 잴 것은 세지 않고, 잰 것이 절반이 안 되면 '확인 못 함'으로 둡니다 — 못 잰 칸을 0점이나 기본값으로 메우지 않습니다."],
-        ["관문 항목", f"상환 능력 · 상장 유지 · 대주주·경영진 가운데 {GATE_LOW}점 미만이 있으면 '안 넣는다'에서 시작합니다. 가장 낮은 두 항목은 저절로 위에 보입니다."],
-        ["기준표 판", f"지금 기준표는 {SCORE_VER}판입니다. 판단을 고정하면 그때의 점수와 판이 기록에 남습니다. 기준을 바꾸면 판을 올리고, 이미 고정한 기록은 고정할 때의 점수를 그대로 두고 새 판 점수를 따로 보여 줍니다."],
+        ["판단 규칙", f"점수를 판단 규칙 {JUDGE_VER}판에 넣어 넣는다 · 안 넣는다 · 판단 못 함을 정합니다. 사람도 AI도 판단하지 않습니다. 안 넣는다를 먼저 봅니다 — "
+                     "안 넣을 까닭이 확인됐으면 다른 칸을 못 읽었어도 안 넣습니다. 넣는다는 관문 항목을 모두 확인했고 '확인 못 함'이 적을 때만입니다."],
+        ["결과 나누기", f"발행 뒤의 공시와 주가로 좋음 · 본전 · 나쁨 · 아직 모름으로 나눕니다. 결과는 판단을 모두 저장한 뒤에 가져옵니다. "
+                     "잔액은 전환 · 취득 공시를 차례로 이어 셉니다 — 잔액이 늘어난 공시는 앞서 되산 사채가 다시 잔액에 든 것(재매각이거나, "
+                     "전환청구 공시가 회사가 되사 가진 사채를 잔액에 넣어 적은 것)으로 따로 세고, "
+                     "되산 것보다 많이 늘었거나 발행액보다 큰 잔액은 적을 때 틀린 수로 보고 쓰지 않습니다. 공시로 잔액이 남으면 만기 뒤 첫 정기보고서"
+                     "(거기 미상환 표가 없으면 마지막 공시 뒤 · 만기 전의 마지막 보고서, 만기 전이면 가장 최근 보고서)의 미상환 표를 봅니다 — "
+                     "표에 이 회차가 없거나 잔액이 0이면 다 없어진 것, 표가 없으면 모름입니다. "
+                     f"결과 판정은 {RESULT_VER}판입니다 — 고치면 판을 올리고, 옛 판으로 나눈 결과는 [돌리기] 때 다시 가져옵니다(판단은 그대로)."],
+        ["채점", "넣는다는 좋음 · 본전이면 맞음, 나쁨이면 틀림입니다. 안 넣는다는 나쁨이면 맞음, 좋음 · 본전이면 틀림입니다(좋음은 놓친 기회). "
+                "판단 못 함 · 아직 모름 · 결과 전은 채점하지 않고 따로 셉니다. 건수가 적을 때는 비율이 크게 흔들립니다."],
+        ["공정하게", "결과를 가져온 뒤에 내린 판단(규칙 판을 올려 다시 판단한 것 포함)과 저장 뒤 바뀐 판단(지문이 다름)은 성적표에서 뺍니다. "
+                    "상장폐지된 회사도 빼지 않습니다 — 지금 시장 구분은 보지 않고, 그때 시장은 발행일 앞 사업보고서로 봅니다."],
+        ["기준표 판", f"점수 기준표는 {SCORE_VER}판, 판단 규칙은 {JUDGE_VER}판입니다. 판단마다 두 판 번호와 그때의 점수를 남깁니다. 결과를 보고 기준을 바꾸면 판을 올리고 다른 기간으로 다시 채점합니다."],
+        ["한 번에 돌리는 건수", f"[돌리기] 한 번에 PC는 {RUN['pc']}건, 별도 사이트는 {RUN['web']}건을 판단하고, 이어서 그 달에 판단해 둔 건의 결과를 가져옵니다. "
+                              "DART 하루 호출 한도(020)에 걸리면 그 건은 저장하지 않고 멈춥니다 — 다음 날 그 건부터 이어 갑니다."],
         ["본전 할인율", "이항모형(Temp 방식)으로 계산한 값이 발행액과 같아지는 할인율입니다. 이 할인율이 회사가 실제로 무는 이자율보다 높으면 투자자가 싸게 받은 조건, 낮으면 비싸게 받은 조건으로 읽습니다 — 실제 이자율로 다시 계산한 값이 발행액보다 큰지 작은지와 같은 말입니다. 전환권 값이 커서 이 할인율이 나오지 않는 건은 실제 이자율로 계산한 값이 발행액의 몇 %인지를 봅니다. 등급이 없는 회사의 할인율을 지어내지 않으려고 거꾸로 구합니다."],
         ["구성요소", "본전 할인율에서 일반사채 · 전환권 · Put · Call의 값을 나눕니다. 합은 발행액입니다. 원문에서 읽지 못한 조건이 있으면 계산하지 않고 어느 칸인지 알립니다."],
-        ["약속을 지킨 비율", "자금 사용 · 납입 일정 · 실적 전망 · 시설투자 가운데 지킴이나 어김으로 확인된 것만 셉니다. 확인된 것이 3건이 안 되면 비율을 내지 않습니다."],
-        ["회사 몫과 시장 몫", "회사 몫 = 주가 수익률 − 시장 등락률. 시장은 사업별 업종지수를 매출 비중으로 가중한 값이고, 지수를 고르지 않았으면 코스피(코스닥)입니다."],
-        ["채점", "(확률 − 결과)²입니다. 맞으면 0에 가깝고, 늘 50%라고 하면 0.25입니다. 한 건으로는 실력과 운을 가를 수 없어 건수가 쌓인 평균을 봅니다."],
-        ["단순 예측", f"'{P_UP}'은 누구나 쓸 수 있는 숫자 {BASE_UP}%와 견줍니다 — 서울경제가 10년치 2,327건에서 한 번이라도 이익 구간에 든 비율입니다. 기사의 기준이 여기의 '종가가 그날의 전환가를 넘음'과 같은지는 확인하지 못했습니다."],
-        ["고정과 봉인", "판단을 고정하면 시각과 지문이 남고 프로그램이 고치기를 거절합니다. AI 판단과 결과는 고정하기 전에는 봉한 시각만 보입니다."],
-        ["기록 옮기기", "[내보내기]로 받은 파일을 다른 PC나 브라우저에서 [가져오기]합니다. 같은 회차끼리 맞추고, 고정한 기록은 바꾸지 않습니다. 고정한 뒤 바뀐 기록은 지문이 다르다고 알립니다."],
+        ["약속을 지킨 비율", "자금 사용 · 납입 일정 · 실적 전망 · 시설투자 가운데 공시로 지킴이나 어김이 확인된 것만 셉니다. 확인된 것이 3건이 안 되면 비율을 내지 않습니다."],
+        ["회사 몫과 시장 몫", "결과의 회사 몫 = 주가 수익률 − 같은 기간 코스피(코스닥) 등락률입니다. 판단에는 쓰지 않고 결과 옆에 보여 주기만 합니다."],
+        ["기록 옮기기", "[내보내기]로 받은 파일을 다른 PC나 브라우저에서 [가져오기]합니다. 같은 회차끼리 합치고, 판단은 판마다 먼저 한 쪽을 둡니다 (나중 판단으로 덮지 않습니다)."],
     ],
-    "src": [{"t": "서울경제 2026-11-03 — 메자닌 2,327건", "url": "https://m.sedaily.com/article/20109124"}, {"t": "더벨 2026-04 — 메자닌 투자 기준", "url": "https://www.thebell.co.kr/front/newsview.asp?key=202604141658169440104423"}],
+    "src": [{"t": "더벨 2026-04 — 메자닌 투자 기준", "url": "https://www.thebell.co.kr/front/newsview.asp?key=202604141658169440104423"}],
 }
-
-
-def refit(cid, fixed):
-    """원문에서 읽지 못한 조건을 직접 넣고 조건의 값을 다시 계산한다."""
-    d = _open_case(cid)
-    new = dict((d["facts"]["value"] or {}).get("fixed") or {})
-    for k, v in (fixed or {}).items():
-        if k not in FIX:
-            raise ValueError(f"직접 넣을 수 없는 칸입니다: {k}")
-        if v in (None, ""):
-            new.pop(k, None)
-            continue
-        v = dart.kdate(str(v)) if FIX[k] else _numeric(str(v).replace(",", ""))
-        if v is None:
-            raise ValueError(f"{k} 값을 읽지 못했습니다 — {'날짜는 2024-01-27처럼' if FIX[k] else '숫자로'} 적어 주세요.")
-        new[k] = v
-    price_it(d["facts"]["value"], d["terms"], d.get("loan"), new)
-    _write(_file(cid), d)
-
-
-def _result(cid):
-    """결과를 연다 — 봉해 둔 것이 없으면 모아서 봉하고, 고른 업종지수로 시장 몫을 센다."""
-    d = load(cid)
-    if not d.get("locked"):
-        raise ValueError("판단을 고정한 뒤에 결과를 엽니다.")
-    if "result" not in _read(_seal_file(cid), {}):
-        seal(cid, "result", fetch_outcome(d))
-    got = share_market(d, _unpack(_read(_seal_file(cid), {})["result"]["body"]))
-    if got:
-        d["after"]["share"] = got
-        _write(_file(cid), d)
-
-
-def _lock(cid):
-    lock(cid)
-    if "result" in _read(_seal_file(cid), {}):
-        _result(cid)
-
-
-def _again(cid):
-    """공시에서 사실을 다시 모은다 (내가 적은 칸과 원문 확인 표시는 그대로)."""
-    d = _open_case(cid)
-    new = gather(d["deal"]["rc"])
-    guard(new, new["deal"]["issue"])
-    fixed = (d["facts"].get("value") or {}).get("fixed") or {}
-    _write(_file(cid), {**d, **new})
-    if fixed:
-        refit(cid, fixed)
 
 
 def _do(method, name, q, st):
     if method == "GET":
-        return (RULES if name == "rules" else cases() if name == "cases" else view(q.get("id")) if name == "case" else month(q.get("ym"), int(q.get("skip") or 0)) if name == "month"
-                else deals(q.get("corp")) if name == "deals" else export_all() if name == "export" else None)
-    cid = st.get("id")
-    if name == "new":
-        return {"id": create(gather(st.get("rc")))}
-    if name == "index":
-        return index_change(str(st.get("code") or ""), market.edate(st["issue"], -12).isoformat(), st["issue"])
-    act = {"save": lambda: save(cid, st.get("mine")), "fix": lambda: refit(cid, st.get("fixed")), "check": lambda: mark(cid, st.get("key"), st.get("state") or "", st.get("value") or "", st.get("memo") or ""),
-           "lock": lambda: _lock(cid), "after": lambda: after(cid, st.get("after")), "result": lambda: _result(cid), "again": lambda: _again(cid)}.get(name)
-    if act:
-        act()
-        return view(cid)
-    if name == "drop":
-        drop(cid, st.get("why"))
-        return cases()
+        if name == "rules":
+            return RULES
+        if name == "board":
+            return board(q.get("ver") or None, q.get("ym") or None)
+        if name == "case":
+            return view(q.get("id"))
+        if name == "plan":
+            return plan(q.get("ym"))
+        if name == "export":
+            return export_all()
+        return None
+    if name == "step":
+        return step(st.get("ym"), str(st.get("rc") or ""))
+    if name == "settle":
+        return settle(st.get("id"))
     if name == "import":
-        return {"report": import_all(st.get("bundle")), "cases": cases()}
+        return {"report": import_all(st.get("bundle")), "board": board()}
     return None
 
 
 def route(method, path, q, body):
     try:
         out = _do(method, path.rsplit("/", 1)[-1], q, json.loads(body or "{}") if method == "POST" else {})
+    except Quota as ex:
+        return 429, {"error": str(ex), "quota": True}, JSON, None
     except ValueError as ex:
         return 400, {"error": str(ex)}, JSON, None
     return (200, out, JSON, None) if out is not None else (404, {"error": "not found"}, JSON, None)

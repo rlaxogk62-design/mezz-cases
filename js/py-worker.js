@@ -1,5 +1,5 @@
 /* ㉙ 투자 케이스 사이트의 브라우저 안 파이썬(Pyodide) 작업자 — 대시보드와 같은 파이썬 코드(invest · dart …)를 그대로 돌린다.
- * 기록 폴더(/app/data/invest)는 이 브라우저의 저장소(IndexedDB)에 둔다: 시작할 때 읽어 오고, 기록을 바꾸는 요청(POST /api/invest/…)마다 다시 쓴다.
+ * 기록 폴더(/app/data/invest)는 이 브라우저의 저장소(IndexedDB)에 둔다: 시작할 때 읽어 오고, 기록을 바꾸는 요청(POST /api/invest/… · 달 목록을 저장하는 GET plan)마다 다시 쓴다.
  * PY_FILES는 빌드(build_web.py --site=invest)가 invest.py가 쓰는 모듈로 채운다. */
 const PYODIDE = 'https://cdn.jsdelivr.net/pyodide/v0.26.4/full/';
 importScripts(PYODIDE + 'pyodide.js');
@@ -69,7 +69,7 @@ onmessage = async (e) => {
       const [status, data, ctype, headers] = out.toJs();
       out.destroy();
       const bytes = data.toJs ? data.toJs() : data;
-      if (keep && m.method === 'POST' && m.path.startsWith('/api/invest/')) {
+      if (keep && (m.method === 'POST' || m.path === '/api/invest/plan') && m.path.startsWith('/api/invest/')) {      // plan은 처음 부를 때 그 달 목록을 저장한다
         try { await persist(); } catch (err) {
           postMessage({ id: m.id, error: '기록을 이 브라우저의 저장소에 쓰지 못했습니다 — 저장 공간이나 사생활 보호 설정을 확인하세요.' });
           return;
